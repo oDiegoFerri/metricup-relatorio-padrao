@@ -1,0 +1,1257 @@
+<html lang="pt-BR"><head>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/html-to-image/1.11.13/html-to-image.min.js" integrity="sha512-iZ2ORl595Wx6miw+GuadDet4WQbdSWS3JLMoNfY8cRGoEFy6oT3G9IbcrBeL6AfkgpA51ETt/faX6yLV+/gFJg==" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
+    <script>
+      (function() {
+        // Capture host references before any artifact code runs: Window.parent
+        // is [Replaceable] (a top-level `var parent` in artifact code would
+        // replace the accessor with a data property), and a top-level
+        // `const crypto` would shadow the global — either would otherwise
+        // silently break the bridge for artifacts that worked before.
+        const realParent = window.parent;
+        const cryptoObj = window.crypto;
+        // crypto.randomUUID exists only in Secure Contexts; fall back to a
+        // unique non-crypto id elsewhere (http://LAN-IP dev flows) —
+        // uniqueness is what the bridge needs, unpredictability is
+        // defense-in-depth on top of the source guards.
+        const newRequestId =
+          cryptoObj && typeof cryptoObj.randomUUID === "function"
+            ? function () { return cryptoObj.randomUUID(); }
+            : function () { return Date.now() + "-" + Math.random(); };
+        const originalConsole = window.console;
+        window.console = {
+          log: (...args) => {
+            originalConsole.log(...args);
+            realParent.postMessage({ type: 'console', message: args.join(' ') }, '*');
+          },
+          error: (...args) => {
+            originalConsole.error(...args);
+            realParent.postMessage({ type: 'console', message: 'Error: ' + args.join(' ') }, '*');
+          },
+          warn: (...args) => {
+            originalConsole.warn(...args);
+            realParent.postMessage({ type: 'console', message: 'Warning: ' + args.join(' ') }, '*');
+          }
+        };
+
+        // Bridge request ids are crypto-random (not sequential) so they
+        // cannot be predicted by other frames in the tab.
+        let callbacksMap = new Map();
+        let streamControllers = new Map();
+        
+        window.claude = {
+          complete: (prompt) => {
+            return new Promise((resolve, reject) => {
+              const id = newRequestId();
+              callbacksMap.set(id, { resolve, reject });
+              realParent.postMessage({ type: 'claudeComplete', id, prompt }, '*');
+            });
+          }
+        };
+
+        window.storage = {
+          get: (key, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = newRequestId();
+              callbacksMap.set(id, { resolve, reject });
+              realParent.postMessage({ type: 'storageGet', id, key, shared }, '*');
+            });
+          },
+          set: (key, value, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = newRequestId();
+              callbacksMap.set(id, { resolve, reject });
+              realParent.postMessage({ type: 'storageSet', id, key, value, shared }, '*');
+            });
+          },
+          delete: (key, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = newRequestId();
+              callbacksMap.set(id, { resolve, reject });
+              realParent.postMessage({ type: 'storageDelete', id, key, shared }, '*');
+            });
+          },
+          list: (prefix, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = newRequestId();
+              callbacksMap.set(id, { resolve, reject });
+              realParent.postMessage({ type: 'storageList', id, prefix, shared }, '*');
+            });
+          }
+        };
+
+        let pendingBlobs = new Map();
+        URL.createObjectURL = (blob) => {
+          // Store the blob and create an ID and URL for it
+          const blobId = `blob-${Date.now()}-${Math.random()}`;
+          pendingBlobs.set(blobId, blob);
+          return `blob-request://${blobId}`;
+        };
+
+        URL.revokeObjectURL = (url) => {
+          // Remove the blob from our store
+          const blobId = url.replace("blob-request://", "");
+          pendingBlobs.delete(blobId);
+        };
+
+        const getBlobFromURL = (url) => {
+          const blobId = url.replace("blob-request://", "");
+          return pendingBlobs.get(blobId);
+        };
+
+        // Override global fetch with streaming support
+        window.fetch = (url, init = {}) => {
+          return new Promise((resolve, reject) => {
+            const id = newRequestId();
+            const channelId = `fetch-${id}-${Date.now()}`;
+            
+            callbacksMap.set(id, { 
+              resolve: (response) => {
+                // Null-body statuses: Response(stream, {status: 204}) throws
+                // per the Fetch spec, which would escape this resolver and
+                // hang the artifact's await forever.
+                if (response.status === 204 || response.status === 205 || response.status === 304) {
+                  try {
+                    resolve(new Response(null, {
+                      status: response.status,
+                      statusText: response.statusText,
+                      headers: response.headers
+                    }));
+                  } catch (err) {
+                    // Invalid statusText/header bytes can throw here too.
+                    reject(new TypeError(
+                      'Bridge fetch: unconstructable response (status ' + response.status + ')'
+                    ));
+                  }
+                  return;
+                }
+                // Create a ReadableStream for the response body
+                const stream = new ReadableStream({
+                  start(controller) {
+                    streamControllers.set(channelId, controller);
+                  },
+                  cancel() {
+                    streamControllers.delete(channelId);
+                  }
+                });
+                
+                // Create and return the Response with the stream. Response()
+                // requires status in [200, 599]; an opaque/no-cors fetch
+                // forwards status 0, which would throw here and escape the
+                // resolver, hanging the artifact's await. Surface it as a
+                // network-error-shaped rejection instead.
+                try {
+                  resolve(new Response(stream, {
+                    status: response.status,
+                    statusText: response.statusText,
+                    headers: response.headers
+                  }));
+                } catch (err) {
+                  streamControllers.delete(channelId);
+                  reject(new TypeError(
+                    'Bridge fetch: unconstructable response (status ' + response.status + ')'
+                  ));
+                }
+              },
+              reject,
+              channelId
+            });
+            
+            realParent.postMessage({
+              type: 'proxyFetch',
+              id,
+              url,
+              init,
+              channelId
+            }, '*');
+          });
+        };
+
+        window.addEventListener('message', async (event) => {
+          // Only the embedding parent may drive the bridge — sibling and
+          // nested frames can also postMessage into this window.
+          if (event.source !== realParent) return;
+          if (event.data.type === 'takeScreenshot') {
+            // Echo the request's nonce so the requester can correlate the
+            // reply to ITS request — a reply without the expected nonce
+            // (e.g. from a stale pre-remount artifact) is ignored upstream.
+            const screenshotNonce = event.data.nonce;
+            const rootElement = document.getElementById('artifacts-component-root-html');
+            if (!rootElement) {
+              realParent.postMessage({
+                type: 'screenshotError',
+                nonce: screenshotNonce,
+                error: new Error('Root element not found'),
+              }, '*');
+              return;
+            }
+            // Catch CDN load failures (htmlToImage undefined) and toPng errors
+            // so the parent always gets a response instead of hanging forever.
+            try {
+              const screenshot = await htmlToImage.toPng(rootElement, {
+                imagePlaceholder:
+                  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAAXNSR0IArs4c6QAAAA1JREFUGFdjePDgwX8ACOQDoNsk0PMAAAAASUVORK5CYII=",
+              });
+              realParent.postMessage({
+                type: 'screenshotData',
+                nonce: screenshotNonce,
+                data: screenshot,
+              }, '*');
+            } catch (err) {
+              realParent.postMessage({
+                type: 'screenshotError',
+                nonce: screenshotNonce,
+                error: err instanceof Error ? err : new Error(String(err)),
+              }, '*');
+            }
+          } else if (event.data.type === 'claudeComplete') {
+            const callback = callbacksMap.get(event.data.id);
+            if (!callback) return;
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.completion);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'proxyFetchResponse') {
+            const callback = callbacksMap.get(event.data.id);
+            if (!callback) return;
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+              callbacksMap.delete(event.data.id);
+            } else {
+              // Initial response with headers, status, etc.
+              callback.resolve({
+                status: event.data.status,
+                statusText: event.data.statusText,
+                headers: event.data.headers
+              });
+              // Don't delete the callback yet if streaming
+              if (!event.data.body) {
+                callbacksMap.delete(event.data.id);
+              }
+            }
+          } else if (event.data.type === 'proxyFetchStream') {
+            // Handle streaming data chunks
+            const controller = streamControllers.get(event.data.channelId);
+            if (controller) {
+              if (event.data.error) {
+                controller.error(new Error(event.data.error));
+                streamControllers.delete(event.data.channelId);
+              } else if (event.data.done) {
+                controller.close();
+                streamControllers.delete(event.data.channelId);
+                // Clean up the callback
+                const callback = Array.from(callbacksMap.entries()).find(
+                  ([_, value]) => value.channelId === event.data.channelId
+                );
+                if (callback) {
+                  callbacksMap.delete(callback[0]);
+                }
+              } else if (event.data.chunk) {
+                controller.enqueue(new Uint8Array(event.data.chunk));
+              }
+            }
+          } else if (event.data.type === 'storageGet') {
+            const callback = callbacksMap.get(event.data.id);
+            if (!callback) return;
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageSet') {
+            const callback = callbacksMap.get(event.data.id);
+            if (!callback) return;
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageDelete') {
+            const callback = callbacksMap.get(event.data.id);
+            if (!callback) return;
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageList') {
+            const callback = callbacksMap.get(event.data.id);
+            if (!callback) return;
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          }
+        });
+
+        window.addEventListener('click', (event) => {
+          const isEl = event.target instanceof HTMLElement;
+          if (!isEl) return;
+    
+          // find ancestor links
+          const linkEl = event.target.closest("a");
+          if (!linkEl || !linkEl.href) return;
+    
+          event.preventDefault();
+          event.stopImmediatePropagation();
+    
+          if (linkEl.href.startsWith("blob-request:")) {
+            const blob = getBlobFromURL(linkEl.href);
+            if (!blob) return;
+            void blob.arrayBuffer().then((data) => {
+              realParent.postMessage({
+                type: "downloadFile",
+                filename: linkEl.download,
+                data,
+                mimeType: blob.type || "application/octet-stream",
+              });
+            });
+          } else if (linkEl.href.startsWith("data:")) {
+            const [header, base64Data] = linkEl.href.split(",");
+            const mimeMatch = header.match(/data:([^;]+)/);
+            const mimeType = mimeMatch ? mimeMatch[1] : "application/octet-stream";
+            const binaryString = atob(base64Data);
+            const data = Uint8Array.from(binaryString, (c) =>
+              c.charCodeAt(0),
+            ).buffer;
+            realParent.postMessage({
+              type: "downloadFile",
+              filename: linkEl.download,
+              data,
+              mimeType,
+            });
+          } else {
+            let linkUrl;
+            try {
+              linkUrl = new URL(linkEl.href);
+            } catch (error) {
+              return;
+            }
+    
+            if (linkUrl.hostname === window.location.hostname) return;
+      
+            realParent.postMessage({
+              type: 'openExternal',
+              href: linkEl.href,
+            }, '*');
+          }
+      });
+
+        const originalOpen = window.open;
+        window.open = function (url) {
+          realParent.postMessage({
+            type: "openExternal",
+            href: url,
+          }, "*");
+        };
+
+        window.addEventListener('error', (event) => {
+          realParent.postMessage({ type: 'console', message: 'Uncaught Error: ' + event.message }, '*');
+        });
+      })();
+    </script>
+  <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Relatorio Executivo MetricUp - EMERYSEMERYS - Maio 2026</title><link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin=""><link href="https://fonts.googleapis.com/css2?family=Sora:wght@400;600;700;800;900&amp;family=Montserrat:wght@400;500;600;700&amp;display=swap" rel="stylesheet">
+<style>
+/* === RESET E VARIAVEIS === */
+:root{--navy:#040E26;--navy-700:#061434;--navy-600:#0A1C40;--navy-500:#0E2552;--orange:#F18D36;--orange-700:#7D3307;--teal:#3FC9E0;--green:#25D366;--amber:#FFC862;--red:#FF4B4B;--white:#FEFEFE;--text-1:#FEFEFE;--text-2:#B8C5D6;--text-3:#7A8FA6;--text-4:#4A5A70;--radius:12px;--radius-sm:8px}
+*{margin:0;padding:0;box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{background:var(--navy);color:var(--text-1);font-family:Montserrat,sans-serif;font-size:14px;line-height:1.6}
+h1,h2,h3,h4,h5{font-family:Sora,sans-serif}
+
+/* === HEADER === */
+.header{background:linear-gradient(135deg,var(--navy-700) 0%,var(--navy-600) 100%);border-bottom:2px solid var(--orange);padding:20px 32px;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:16px}
+.header-logo{font-family:Sora,sans-serif;font-size:11px;font-weight:700;color:var(--orange);letter-spacing:3px;text-transform:uppercase}
+.header-account{font-family:Sora,sans-serif;font-size:28px;font-weight:800;color:var(--white)}
+.header-sub{font-size:12px;color:var(--text-2);margin-top:2px}
+.badge{display:inline-flex;align-items:center;gap:4px;padding:4px 12px;border-radius:20px;font-size:11px;font-weight:700;font-family:Sora,sans-serif}
+.badge-orange{background:rgba(241,141,54,0.15);color:var(--orange);border:1px solid rgba(241,141,54,0.3)}
+.badge-teal{background:rgba(63,201,224,0.12);color:var(--teal);border:1px solid rgba(63,201,224,0.25)}
+.badge-green{background:rgba(37,211,102,0.12);color:var(--green);border:1px solid rgba(37,211,102,0.25)}
+.badge-red{background:rgba(255,75,75,0.15);color:var(--red);border:1px solid rgba(255,75,75,0.3)}
+.badge-gold{background:linear-gradient(135deg,rgba(255,200,98,0.25),rgba(255,200,98,0.1));color:var(--amber);border:1px solid rgba(255,200,98,0.4)}
+.header-badges{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.nivel-thermo{display:inline-flex;align-items:center;gap:6px;background:linear-gradient(135deg,rgba(37,211,102,0.15),rgba(37,211,102,0.05));border:1px solid rgba(37,211,102,0.35);border-radius:20px;padding:4px 12px;font-family:Sora,sans-serif;font-size:11px;font-weight:700;color:var(--green)}
+
+/* === PATCH 1: NAV STICKY com 8 itens e highlight === */
+.nav{background:var(--navy-700);border-bottom:1px solid rgba(255,255,255,0.07);padding:0 32px;position:sticky;top:0;z-index:100;display:flex;align-items:center;gap:4px;overflow-x:auto}
+.nav a{color:var(--text-3);text-decoration:none;padding:12px 14px;font-size:12px;font-weight:600;white-space:nowrap;border-bottom:2px solid transparent;transition:all 0.2s;font-family:Sora,sans-serif}
+.nav a:hover{color:var(--orange);border-bottom-color:var(--orange)}
+.nav a.active{color:var(--orange) !important;border-bottom:2px solid var(--orange) !important;background:rgba(241,141,54,0.08)}
+
+/* === PATCH 2: SECAO CONFIG === */
+.config-card{background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.10);border-left:4px solid var(--orange);border-radius:var(--radius);padding:20px 24px;margin-bottom:20px}
+.config-card-title{font-family:Sora,sans-serif;font-size:13px;font-weight:700;color:var(--orange);margin-bottom:14px;display:flex;align-items:center;gap:8px}
+.config-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:8px 24px}
+.config-row{display:flex;align-items:center;gap:8px;padding:5px 0;border-bottom:1px solid rgba(255,255,255,0.04);font-size:12px}
+.config-label{color:var(--text-3);font-weight:600;min-width:140px;font-size:11px;text-transform:uppercase;letter-spacing:0.3px}
+.config-value{color:var(--text-1);font-weight:600}
+.badge-status-ok{background:rgba(37,211,102,0.15);color:var(--green);border:1px solid rgba(37,211,102,0.3);border-radius:10px;padding:1px 7px;font-size:10px;font-weight:700;white-space:nowrap}
+.badge-status-warn{background:rgba(255,200,98,0.15);color:var(--amber);border:1px solid rgba(255,200,98,0.3);border-radius:10px;padding:1px 7px;font-size:10px;font-weight:700;white-space:nowrap}
+.badge-status-nd{background:rgba(255,255,255,0.06);color:var(--text-3);border:1px solid rgba(255,255,255,0.1);border-radius:10px;padding:1px 7px;font-size:10px;font-weight:700;white-space:nowrap}
+
+/* === PATCH 3: LEGENDA ORIGEM === */
+.origin-legend-bar{display:flex;gap:16px;flex-wrap:wrap;padding:8px 20px;background:rgba(255,255,255,0.02);border-radius:6px;margin-bottom:28px;font-size:11px;color:var(--text-3);border-bottom:1px solid rgba(255,255,255,0.05)}
+.origin-legend-bar span{display:flex;align-items:center;gap:4px}
+
+/* === PATCH 4: ROAS 5 FAIXAS === */
+.roas-excelente{color:var(--green) !important;font-weight:800 !important}
+.roas-bom{color:var(--green) !important;font-weight:600 !important}
+.roas-regular{color:var(--amber) !important;font-weight:700 !important}
+.roas-atencao{color:var(--orange) !important;font-weight:700 !important}
+.roas-alerta{color:var(--red) !important;font-weight:700 !important}
+.roas-badge-excelente{background:rgba(37,211,102,0.15);color:var(--green);border-radius:4px;padding:1px 5px;font-size:9px;font-weight:700;margin-left:3px}
+.roas-badge-bom{background:rgba(37,211,102,0.10);color:var(--green);border-radius:4px;padding:1px 5px;font-size:9px;font-weight:600;margin-left:3px}
+.roas-badge-regular{background:rgba(255,200,98,0.15);color:var(--amber);border-radius:4px;padding:1px 5px;font-size:9px;font-weight:700;margin-left:3px}
+.roas-badge-atencao{background:rgba(241,141,54,0.15);color:var(--orange);border-radius:4px;padding:1px 5px;font-size:9px;font-weight:700;margin-left:3px}
+.roas-badge-alerta{background:rgba(255,75,75,0.15);color:var(--red);border-radius:4px;padding:1px 5px;font-size:9px;font-weight:700;margin-left:3px}
+
+/* === PATCH 5: BADGE SEMANA PARCIAL === */
+.semana-parcial{display:inline-block;background:rgba(255,200,98,0.15);color:var(--amber);border:1px solid rgba(255,200,98,0.3);border-radius:8px;padding:1px 5px;font-size:9px;font-weight:700;margin-left:3px}
+
+/* === PATCH 6: GAP% CORES MERCADO === */
+.gap-baixo{color:var(--green);font-weight:700}
+.gap-medio{color:var(--orange);font-weight:700}
+.gap-alto{color:var(--red);font-weight:700}
+
+/* === PATCH 7: @media print A4 === */
+@media print{
+  @page{size:A4;margin:15mm 12mm}
+  .nav,.float-btn,button,#claude-static-indicator-container{display:none !important}
+  body{-webkit-print-color-adjust:exact;print-color-adjust:exact}
+  .card,.kpi-card,.top3-card,.ads-top3-card{break-inside:avoid}
+  tr{break-inside:avoid}
+  .table-wrap{overflow:visible !important}
+  table{font-size:9px}
+  td,th{padding:5px 6px !important}
+  .section{padding:20px 18px !important}
+  .header{break-inside:avoid;break-after:avoid}
+  .section-title{break-after:avoid}
+}
+
+/* === COMPONENTES GERAIS === */
+.section{padding:40px 36px;max-width:1400px;margin:0 auto;border-top:1px solid rgba(255,255,255,0.05)}
+.section:first-of-type{border-top:none}
+.section-title{font-family:Sora,sans-serif;font-size:20px;font-weight:800;color:var(--white);margin-bottom:28px;display:flex;align-items:center;gap:10px;border-bottom:2px solid rgba(241,141,54,0.3);padding-bottom:16px}
+.section-num{background:var(--orange);color:var(--navy);border-radius:50%;width:32px;height:32px;display:flex;align-items:center;justify-content:center;font-size:14px;flex-shrink:0}
+.kpi-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:14px;margin-bottom:24px}
+.kpi-card{background:var(--navy-600);border-radius:var(--radius);padding:18px 16px;border:1px solid rgba(255,255,255,0.07)}
+.kpi-label{font-size:11px;color:var(--text-3);font-weight:600;text-transform:uppercase;letter-spacing:0.5px;margin-bottom:6px}
+.kpi-value{font-family:Sora,sans-serif;font-size:22px;font-weight:800;color:var(--white);margin-bottom:4px}
+.kpi-sub{font-size:11px;color:var(--text-3);margin-top:4px}
+.kpi-change{font-size:12px;font-weight:700;margin-top:4px}
+.kpi-change.pos{color:var(--green)}
+.kpi-change.neg{color:var(--red)}
+.card{background:var(--navy-600);border-radius:var(--radius);padding:20px;border:1px solid rgba(255,255,255,0.07);margin-bottom:24px}
+.card:last-of-type{margin-bottom:0}
+.card-title{font-family:Sora,sans-serif;font-size:14px;font-weight:700;color:var(--orange);margin-bottom:18px;display:flex;align-items:center;gap:6px}
+.data-origin{font-size:10px;padding:2px 8px;border-radius:10px;font-weight:700;margin-left:4px}
+.origin-lido{background:rgba(63,201,224,0.15);color:var(--teal)}
+.origin-est{background:rgba(255,200,98,0.15);color:var(--amber)}
+.table-wrap{overflow-x:auto;margin-top:16px}
+table{width:100%;border-collapse:collapse;font-size:12px}
+th{background:rgba(255,255,255,0.04);color:var(--text-3);font-weight:700;padding:10px 12px;text-align:left;border-bottom:1px solid rgba(255,255,255,0.08);font-size:11px;text-transform:uppercase;letter-spacing:0.5px}
+td{padding:9px 10px;border-bottom:1px solid rgba(255,255,255,0.04);color:var(--text-2);vertical-align:middle}
+tr:hover td{background:rgba(255,255,255,0.02)}
+.rank-gold td{background:rgba(255,200,98,0.04)}
+.rank-silver td{background:rgba(180,180,200,0.03)}
+.rank-bronze td{background:rgba(205,127,50,0.03)}
+.insight-block{margin-top:24px;border-radius:var(--radius);overflow:hidden;border:1px solid rgba(255,255,255,0.06);padding:20px 22px}
+.insight-header{background:rgba(255,255,255,0.04);padding:10px 16px;font-family:Sora,sans-serif;font-size:12px;font-weight:700;color:var(--orange);margin:-20px -22px 14px -22px}
+.insight-item{padding:10px 0;border-bottom:1px solid rgba(255,255,255,0.04);font-size:13px;display:flex;align-items:flex-start;gap:8px}
+.insight-item:last-child{border-bottom:none;padding-bottom:0}
+.rank-badge{display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border-radius:16px;font-size:11px;font-weight:800;font-family:Sora,sans-serif}
+.rank-1{background:linear-gradient(135deg,rgba(255,200,98,0.3),rgba(255,200,98,0.1));color:var(--amber);border:1px solid rgba(255,200,98,0.4)}
+.rank-2{background:linear-gradient(135deg,rgba(192,192,210,0.25),rgba(192,192,210,0.08));color:#C8C8E0;border:1px solid rgba(192,192,210,0.3)}
+.rank-3{background:linear-gradient(135deg,rgba(205,127,50,0.25),rgba(205,127,50,0.08));color:#CD7F32;border:1px solid rgba(205,127,50,0.3)}
+.top3-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:16px;margin-bottom:24px}
+.top3-card{background:var(--navy-600);border-radius:var(--radius);padding:20px;border:1px solid rgba(255,255,255,0.07);position:relative;overflow:hidden}
+.top3-card.gold{border-top:3px solid var(--amber)}
+.top3-card.silver{border-top:3px solid #C0C0D0}
+.top3-card.bronze{border-top:3px solid #CD7F32}
+.top3-card-rank{position:absolute;top:12px;right:12px;font-size:22px}
+.top3-card-name{font-family:Sora,sans-serif;font-size:13px;font-weight:700;color:var(--white);margin:8px 0 4px}
+.top3-card-val{font-family:Sora,sans-serif;font-size:22px;font-weight:800;color:var(--green)}
+.top3-card-sub{font-size:11px;color:var(--text-3);margin-top:4px}
+.funnel-wrap{display:flex;gap:20px;align-items:flex-start;flex-wrap:wrap}
+.funnel-main{flex:2;min-width:280px}
+.funnel-stats{flex:1;min-width:180px;display:flex;flex-direction:column;gap:10px}
+.funnel-step{position:relative;margin:0 auto;padding:16px 24px;text-align:center;display:flex;flex-direction:column;align-items:center;justify-content:center;border-radius:6px;margin-bottom:4px}
+.funnel-step-1{background:rgba(63,201,224,0.15);border:1px solid rgba(63,201,224,0.25);width:100%}
+.funnel-step-2{background:rgba(255,200,98,0.12);border:1px solid rgba(255,200,98,0.25);width:85%}
+.funnel-step-3{background:rgba(37,211,102,0.15);border:1px solid rgba(37,211,102,0.3);width:70%}
+.funnel-arrow{text-align:center;font-size:11px;padding:2px 0;display:flex;align-items:center;justify-content:center;gap:8px;margin:2px 0}
+.funnel-val{font-family:Sora,sans-serif;font-size:18px;font-weight:800}
+.funnel-label{font-size:10px;color:var(--text-3);font-weight:600;text-transform:uppercase;letter-spacing:0.5px}
+.stat-mini{background:var(--navy-700);border-radius:8px;padding:12px;border:1px solid rgba(255,255,255,0.06)}
+.stat-mini-label{font-size:10px;color:var(--text-3);font-weight:600;margin-bottom:4px;text-transform:uppercase}
+.stat-mini-val{font-family:Sora,sans-serif;font-size:18px;font-weight:800;color:var(--white)}
+.stat-mini-sub{font-size:10px;color:var(--text-3);margin-top:2px}
+.chart-daily-wrap{position:relative;margin:12px 0}
+.chart-bars{display:flex;align-items:flex-end;gap:4px;height:120px;padding:8px 4px;position:relative}
+.bar-wrap{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;height:100%;position:relative;cursor:pointer}
+.bar{width:100%;border-radius:3px 3px 0 0;min-height:4px}
+.bar-label{font-size:9px;color:var(--text-3);margin-top:3px;text-align:center}
+.bar-avg-line{position:absolute;left:0;right:0;height:2px;background:rgba(241,141,54,0.7);pointer-events:none}
+.bar-avg-label{position:absolute;right:4px;font-size:9px;color:var(--orange);font-weight:700;top:-12px}
+.tooltip-day{position:absolute;bottom:calc(100% + 6px);left:50%;transform:translateX(-50%);background:var(--navy-700);border:1px solid rgba(241,141,54,0.4);border-radius:8px;padding:7px 11px;font-size:11px;white-space:nowrap;z-index:50;pointer-events:none;display:none;box-shadow:0 4px 16px rgba(0,0,0,0.5)}
+.tooltip-day .t-date{font-family:Sora,sans-serif;font-weight:700;color:var(--orange);font-size:11px;margin-bottom:2px}
+.tooltip-day .t-un{color:var(--green);font-weight:700}
+.tooltip-day .t-gmv{color:var(--amber);font-weight:700}
+.bar-wrap:hover .tooltip-day{display:block}
+.heatmap-grid{display:grid;grid-template-columns:72px repeat(7,1fr);gap:3px;margin-top:14px;margin-bottom:10px}
+.heatmap-header{font-size:11px;color:var(--text-3);text-align:center;padding:4px;font-weight:600}
+.heatmap-label{font-size:11px;color:var(--text-3);display:flex;align-items:center;justify-content:flex-end;padding-right:6px;height:30px}
+.heatmap-cell{height:30px;border-radius:4px;display:flex;align-items:center;justify-content:center;font-size:10px;font-weight:600;transition:all 0.2s;cursor:pointer;position:relative}
+.heatmap-cell:hover{transform:scale(1.08);z-index:10}
+.heatmap-tooltip{position:absolute;bottom:calc(100% + 4px);left:50%;transform:translateX(-50%);background:var(--navy-700);border:1px solid rgba(241,141,54,0.4);border-radius:6px;padding:6px 10px;font-size:11px;white-space:nowrap;z-index:100;pointer-events:none;display:none;box-shadow:0 4px 12px rgba(0,0,0,0.5)}
+.heatmap-cell:hover .heatmap-tooltip{display:block}
+.day-totals{display:flex;gap:6px;margin-top:12px;margin-bottom:10px;flex-wrap:wrap}
+.day-total-item{flex:1;min-width:70px;background:var(--navy-700);border-radius:8px;padding:7px;text-align:center}
+.day-total-bar-wrap{height:36px;display:flex;align-items:flex-end;justify-content:center;margin:3px 0}
+.day-total-bar{width:22px;border-radius:3px 3px 0 0;min-height:4px}
+.day-total-name{font-size:10px;color:var(--text-3)}
+.day-total-value{font-family:Sora,sans-serif;font-size:14px;font-weight:800;color:var(--green)}
+.perf-table-wrap{margin-top:12px}
+.perf-row{display:grid;grid-template-columns:1fr 1fr 1fr 1.2fr;gap:0;border-bottom:1px solid rgba(255,255,255,0.05)}
+.perf-row:last-child{border-bottom:none}
+.perf-row.header{background:rgba(255,255,255,0.04)}
+.perf-cell{padding:10px 14px;font-size:12px}
+.perf-cell.metric{color:var(--text-3);font-weight:600}
+.perf-cell.current{font-weight:700;color:var(--white)}
+.perf-cell.previous{color:var(--text-3)}
+.change-pos{color:var(--green)}
+.change-neg{color:var(--red)}
+.change-block{display:flex;align-items:center;gap:6px}
+.change-arrow{font-size:14px;font-weight:900}
+.change-pct{font-size:13px;font-weight:800}
+.change-abs{font-size:10px;color:var(--text-3);margin-top:1px}
+.full-thermo-wrap{display:flex;align-items:center;gap:20px;flex-wrap:wrap;margin-bottom:14px}
+.full-thermo-bar{flex:1;min-width:200px}
+.thermo-track{height:20px;background:rgba(255,255,255,0.06);border-radius:10px;overflow:hidden;position:relative}
+.thermo-fill{height:100%;border-radius:10px;transition:width 0.8s ease;display:flex;align-items:center;justify-content:flex-end;padding-right:8px;font-size:11px;font-weight:700;color:var(--navy)}
+.score-breakdown{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;margin-top:14px}
+.score-item{background:var(--navy-700);border-radius:8px;padding:12px;border-left:3px solid}
+.score-item-label{font-size:10px;color:var(--text-3);font-weight:700;text-transform:uppercase;margin-bottom:6px}
+.score-item-val{font-family:Sora,sans-serif;font-size:16px;font-weight:800}
+.score-item-bar{height:4px;border-radius:2px;margin-top:6px;overflow:hidden;background:rgba(255,255,255,0.06)}
+.score-item-fill{height:100%;border-radius:2px}
+.ads-diff-pos{color:var(--green);font-size:11px;font-weight:700}
+.ads-diff-neg{color:var(--red);font-size:11px;font-weight:700}
+.ads-diff-neu{color:var(--text-3);font-size:11px}
+.progress-bar-wrap{margin:7px 0}
+.progress-bar-label{display:flex;justify-content:space-between;font-size:11px;color:var(--text-3);margin-bottom:3px}
+.progress-bar-bg{height:7px;background:rgba(255,255,255,0.06);border-radius:4px;overflow:hidden}
+.progress-bar-fill{height:100%;border-radius:4px}
+.fill-orange{background:var(--orange)}
+.fill-green{background:var(--green)}
+.fill-red{background:var(--red)}
+.fill-teal{background:var(--teal)}
+.dual-bar-bg{height:9px;background:rgba(255,255,255,0.06);border-radius:5px;overflow:hidden;display:flex}
+.dual-bar-used{height:100%;background:var(--orange)}
+.dual-bar-avail{height:100%;background:var(--green)}
+.space-avail{background:linear-gradient(135deg,rgba(37,211,102,0.12),rgba(37,211,102,0.04));border:2px solid rgba(37,211,102,0.3);border-radius:var(--radius);padding:14px;margin-top:8px}
+.space-avail-label{font-size:10px;color:var(--green);font-weight:700;text-transform:uppercase;letter-spacing:0.5px;margin-bottom:3px}
+.space-avail-val{font-family:Sora,sans-serif;font-size:18px;font-weight:800;color:var(--green)}
+.competitor-row-you{background:rgba(37,211,102,0.05)!important;border-left:3px solid var(--green)}
+.competitor-row-you td{color:var(--green)!important}
+.ads-top3{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:16px;margin-bottom:24px}
+.ads-top3-card{background:var(--navy-600);border-radius:var(--radius);padding:20px;border:1px solid rgba(255,255,255,0.07);position:relative}
+.ads-top3-card.gold{border-top:3px solid var(--amber)}
+.ads-top3-card.silver{border-top:3px solid #C0C0D0}
+.ads-top3-card.bronze{border-top:3px solid #CD7F32}
+.ads-kpi-row{display:flex;gap:10px;flex-wrap:wrap;margin-top:10px}
+.ads-kpi-mini{flex:1;min-width:65px;background:var(--navy-700);border-radius:6px;padding:7px;text-align:center}
+.ads-kpi-mini-label{font-size:9px;color:var(--text-3);font-weight:700;text-transform:uppercase;margin-bottom:2px}
+.ads-kpi-mini-val{font-family:Sora,sans-serif;font-size:14px;font-weight:800}
+.acos-green{color:var(--green);font-weight:700}
+.acos-amber{color:var(--amber);font-weight:700}
+.acos-red{color:var(--red);font-weight:700}
+.acos-badge{display:inline-block;padding:1px 5px;border-radius:3px;font-size:10px;font-weight:700;margin-left:3px}
+.acos-badge-green{background:rgba(37,211,102,0.15);color:var(--green)}
+.acos-badge-amber{background:rgba(255,200,98,0.15);color:var(--amber)}
+.acos-badge-red{background:rgba(255,75,75,0.15);color:var(--red)}
+.float-btn{position:fixed;top:16px;right:16px;z-index:9999;background:var(--orange);color:var(--navy);border:none;border-radius:24px;padding:10px 20px;font-family:Sora,sans-serif;font-size:13px;font-weight:700;cursor:pointer;box-shadow:0 4px 16px rgba(241,141,54,0.4);transition:all 0.2s}
+.float-btn:hover{background:var(--amber);transform:translateY(-2px)}
+.val-green{color:var(--green)!important;font-weight:700}
+.val-red{color:var(--red)!important;font-weight:700}
+.promo-filter-btn{background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.1);color:var(--text-3);border-radius:6px;padding:5px 11px;font-size:11px;font-weight:600;cursor:pointer;transition:all 0.2s;margin:0 4px 4px 0}
+.promo-filter-btn:hover,.promo-filter-btn.active{background:var(--orange);color:var(--navy);border-color:var(--orange)}
+@media(max-width:768px){.section{padding:16px}.kpi-grid{grid-template-columns:repeat(2,1fr)}.top3-grid{grid-template-columns:1fr}.ads-top3{grid-template-columns:1fr}}
+</style>
+</head>
+<body id="artifacts-component-root-html">
+<button class="float-btn" onclick="dlReport()">⬇ Baixar Relatorio HTML</button>
+
+<!-- HEADER -->
+<div class="header">
+  <div>
+    <div class="header-logo">◆ METRIC UP | RELATORIO EXECUTIVO</div>
+    <div class="header-account">EMERYSEMERYS</div>
+    <div class="header-sub" style="margin-top:4px">
+      <span style="color:var(--text-3)">Conta:</span> EMERYSEMERYS20230927124239 &nbsp;|&nbsp;
+      <span style="color:var(--text-3)">Ativo desde:</span> 27/09/2023 &nbsp;|&nbsp;
+      <span style="color:var(--text-3)">Categoria:</span> Casa, Moveis e Decoracao &nbsp;|&nbsp;
+      <span style="color:var(--text-3)">Fulfillment:</span> Full ativo
+    </div>
+  </div>
+  <div class="header-badges">
+    <div class="nivel-thermo">
+      <svg width="18" height="18" viewBox="0 0 18 18" fill="none"><rect x="7" y="2" width="4" height="10" rx="2" fill="rgba(37,211,102,0.3)" stroke="rgba(37,211,102,0.8)" stroke-width="1"></rect><rect x="7.5" y="8" width="3" height="5" rx="0" fill="#25D366"></rect><circle cx="9" cy="14" r="3" fill="#25D366"></circle></svg>
+      <span style="color:var(--green)">⭐ MercadoLider Verde</span>
+    </div>
+    <span class="badge badge-teal">Periodo: Mai/26</span>
+    <span class="badge badge-teal">Comparativo: Mai/25</span>
+    <span class="badge badge-red">Full Score: 56/100 ⚠</span>
+    <span class="badge badge-teal">Posicao: +500</span>
+    <span class="badge badge-green">📅 10/06/2026</span>
+  </div>
+</div>
+
+<!-- PATCH NAV com 8 itens incluindo #config -->
+<nav class="nav" id="main-nav">
+  <a href="#config" class="">⚙️ Config</a>
+  <a href="#vendas">📈 Vendas</a>
+  <a href="#produtos" class="">📦 Produtos ABC</a>
+  <a href="#promocoes" class="active">🏷 Promocoes</a>
+  <a href="#full">🏠 Est. Full</a>
+  <a href="#mercado">🌎 Mercado</a>
+  <a href="#ads">🎯 ADS</a>
+  <a href="#plano">📋 Plano</a>
+</nav>
+
+<!-- PATCH: SECAO CONFIG + LEGENDA -->
+<div id="config" style="max-width:1400px;margin:0 auto;padding:24px 32px 0">
+  <div class="config-card">
+    <div class="config-card-title">⚙️ Configuracoes da Analise</div>
+    <div class="config-grid">
+      <div class="config-row"><span class="config-label">PERIODO DE ANALISE</span><span class="config-value">Mai/26</span><span class="badge-status-ok">Auto</span></div>
+      <div class="config-row"><span class="config-label">COMPARATIVO PRIMARIO</span><span class="config-value">Mai/25 (mesmo mes, ano ant.)</span><span class="badge-status-ok">✓</span></div>
+      <div class="config-row"><span class="config-label">COMPARATIVO ADS</span><span class="config-value">Abr/26 (mes imediatamente ant.)</span><span class="badge-status-ok">✓</span></div>
+      <div class="config-row"><span class="config-label">CONTA</span><span class="config-value">EMERYSEMERYS20230927124239</span><span class="badge-status-ok">👤 Lido</span></div>
+      <div class="config-row"><span class="config-label">ATIVO DESDE</span><span class="config-value">27/09/2023</span><span class="badge-status-ok">👤 Lido</span></div>
+      <div class="config-row"><span class="config-label">CATEGORIA PRINCIPAL</span><span class="config-value">Casa, Moveis e Decoracao</span><span class="badge-status-ok">👤 Lido</span></div>
+      <div class="config-row"><span class="config-label">FULFILLMENT</span><span class="config-value">Full ativo</span><span class="badge-status-ok">👤 Lido</span></div>
+      <div class="config-row"><span class="config-label">NIVEL ML</span><span class="config-value">MercadoLider Verde</span><span class="badge-status-ok">👤 Lido</span></div>
+      <div class="config-row"><span class="config-label">PLANILHA CMV</span><span class="config-value">Nao fornecida → Curva ABC</span><span class="badge-status-nd">N/D</span></div>
+      <div class="config-row"><span class="config-label">ACESSO ADS</span><span class="config-value">Disponivel (painel direto)</span><span class="badge-status-ok">✓</span></div>
+      <div class="config-row"><span class="config-label">ACESSO AO PAINEL</span><span class="config-value">Confirmado (somente leitura)</span><span class="badge-status-ok">✓</span></div>
+      <div class="config-row"><span class="config-label">METODO APLICADO</span><span class="config-value">5Qs Metric Up | Curva ABC</span><span class="badge-status-ok">✓</span></div>
+    </div>
+  </div>
+  <div class="origin-legend-bar">
+    <span>Origem dos dados:</span>
+    <span>👤 Lido do painel</span>
+    <span>📷 Estimado (metodologia declarada)</span>
+    <span>▢ N/D (instrucao ao cliente no rodape)</span>
+  </div>
+</div>
+
+
+<!-- ===== SECAO 1: VENDAS ===== -->
+<div id="vendas" class="section">
+<div class="section-title" style="margin-bottom:28px"><span class="section-num">📈</span> 1. Vendas &amp; Desempenho <span class="data-origin origin-lido" style="font-size:11px">👤 LIDO</span></div>
+<div style="font-size:11px;color:var(--text-3);margin-bottom:16px">Maio 2026 • Comparativo vs Maio 2025</div>
+<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:16px;margin-bottom:20px">
+<div class="card"><div class="card-title">Desempenho Geral <span class="data-origin origin-lido">👤</span></div><table style="width:100%"><tbody><tr><td style="color:var(--text-3);font-size:12px">Vendas Brutas (GMV)</td><td class="val-green" style="text-align:right">R$ 54.036</td><td style="color:var(--green);font-size:11px;text-align:right">↑ +152%</td></tr><tr><td style="color:var(--text-3);font-size:12px">Unidades Vendidas</td><td class="val-green" style="text-align:right">439</td><td style="color:var(--green);font-size:11px;text-align:right">↑ +120%</td></tr><tr><td style="color:var(--text-3);font-size:12px">Pedidos (Qtd Vendas)</td><td class="val-green" style="text-align:right">433</td><td style="color:var(--green);font-size:11px;text-align:right">↑ +118%</td></tr><tr><td style="color:var(--text-3);font-size:12px">Ticket Medio/Venda</td><td style="font-weight:700;text-align:right">R$ 124,79</td><td style="color:var(--green);font-size:11px;text-align:right">↑ +15%</td></tr><tr><td style="color:var(--text-3);font-size:12px">Ticket Medio/Unid.</td><td style="font-weight:700;text-align:right">R$ 123,09</td><td></td></tr><tr><td style="color:var(--text-3);font-size:12px">Visitas Unicas</td><td style="font-weight:700;text-align:right">10.935</td><td style="color:var(--green);font-size:11px;text-align:right">↑ +88%</td></tr><tr><td style="color:var(--text-3);font-size:12px">Conversao</td><td style="font-weight:700;text-align:right">4,0%</td><td style="color:var(--green);font-size:11px;text-align:right">↑ +0,8pp</td></tr><tr><td style="color:var(--text-3);font-size:12px">Compradores Unicos</td><td style="font-weight:700;text-align:right">432</td><td></td></tr></tbody></table></div>
+<div class="card"><div class="card-title">Cancelamentos &amp; Devolucoes <span class="data-origin origin-lido">👤</span></div><table style="width:100%"><tbody><tr><td style="color:var(--text-3);font-size:12px">Cancelamentos</td><td style="font-weight:700;text-align:right">9</td><td style="color:var(--red);font-size:11px;text-align:right">↑ +3</td></tr><tr><td style="color:var(--text-3);font-size:12px">Val. Cancelamentos</td><td class="val-red" style="text-align:right">R$ 1.074</td><td></td></tr><tr><td style="color:var(--text-3);font-size:12px">Devolucoes</td><td style="font-weight:700;text-align:right">14</td><td style="color:var(--amber);font-size:11px;text-align:right">↑ +5</td></tr><tr><td style="color:var(--text-3);font-size:12px">Val. Devolucoes</td><td style="font-weight:700;text-align:right;color:var(--amber)">R$ 1.732</td><td></td></tr></tbody></table></div>
+</div>
+<div class="kpi-grid">
+<div class="kpi-card"><div class="kpi-label">GMV</div><div class="kpi-value val-green">R$ 54.036</div><div class="kpi-change pos">↑ +152% vs mai/25</div></div>
+<div class="kpi-card"><div class="kpi-label">Ticket Medio</div><div class="kpi-value">R$ 124,79</div><div class="kpi-change pos">↑ +15% vs mai/25</div><div class="kpi-sub">GMV ÷ Pedidos</div></div>
+<div class="kpi-card"><div class="kpi-label">Unidades</div><div class="kpi-value val-green">439 un</div><div class="kpi-change pos">↑ +120% vs mai/25</div></div>
+<div class="kpi-card"><div class="kpi-label">Visitas</div><div class="kpi-value">10.935</div><div class="kpi-change pos">↑ +88% vs mai/25</div></div>
+<div class="kpi-card"><div class="kpi-label">Conversao</div><div class="kpi-value">4,0%</div><div class="kpi-change pos">↑ +0,8pp vs mai/25</div></div>
+<div class="kpi-card"><div class="kpi-label">Pedidos</div><div class="kpi-value val-green">433</div><div class="kpi-change pos">↑ +118% vs mai/25</div></div>
+</div>
+
+<!-- FUNIL -->
+<div class="card"><div class="card-title">👖 FUNIL DE CONVERSAO - Maio 2026 <span class="data-origin origin-lido">👤</span></div>
+<div class="funnel-wrap">
+<div class="funnel-main">
+<div class="funnel-step funnel-step-1"><div class="funnel-label">👁 VISITAS UNICAS</div><div class="funnel-val" style="color:var(--teal)">10.935</div></div>
+<div class="funnel-arrow"><div style="flex:1;height:1px;background:rgba(255,255,255,0.08)"></div><div style="color:var(--amber);font-weight:800;font-size:13px;padding:0 8px">12,7% taxa de intencao ↓</div><div style="flex:1;height:1px;background:rgba(255,255,255,0.08)"></div></div>
+<div class="funnel-step funnel-step-2"><div class="funnel-label">🛍 INTENCAO DE COMPRA</div><div class="funnel-val" style="color:var(--amber)">1.389 interessados</div><div style="font-size:12px;color:var(--green);font-weight:700;margin-top:3px">R$ 175.503 💰 DINHEIRO NA MESA!</div></div>
+<div class="funnel-arrow"><div style="flex:1;height:1px;background:rgba(255,255,255,0.08)"></div><div style="color:var(--green);font-weight:800;font-size:13px;padding:0 8px">31,2% taxa de fechamento ↓</div><div style="flex:1;height:1px;background:rgba(255,255,255,0.08)"></div></div>
+<div class="funnel-step funnel-step-3"><div class="funnel-label">✅ VENDAS CONCRETIZADAS</div><div class="funnel-val" style="color:var(--green)">433 pedidos</div><div style="font-size:12px;color:var(--green);margin-top:3px">R$ 54.036</div></div>
+</div>
+<div class="funnel-stats">
+<div class="stat-mini"><div class="stat-mini-label">CONVERSAO TOTAL 👤</div><div class="stat-mini-val">4,0%</div></div>
+<div class="stat-mini"><div class="stat-mini-label">INTENCAO COMPRA</div><div class="stat-mini-val" style="color:var(--amber)">12,7%</div></div>
+<div class="stat-mini"><div class="stat-mini-label">FECHAMENTO</div><div class="stat-mini-val" style="color:var(--green)">31,2%</div></div>
+<div class="stat-mini" style="border:1px solid rgba(255,75,75,0.3)"><div class="stat-mini-label" style="color:var(--red)">🛍 CARRINHOS ABANDONADOS</div><div class="stat-mini-val" style="color:var(--red)">215</div><div class="stat-mini-sub">R$ 26.830 perdidos</div></div>
+</div>
+</div>
+<div style="margin-top:10px;padding:9px 14px;background:rgba(255,75,75,0.08);border:1px solid rgba(255,75,75,0.2);border-radius:8px;font-size:12px;color:var(--red)">⚠ 215 Carrinhos Abandonados = R$ 26.830 perdidos! Cupom de recuperacao, rever preco, frete. Potencial 15-20% = R$4-5k/mes.</div>
+</div>
+
+<!-- GRAFICO BARRAS DIARIAS -->
+<div class="card"><div class="card-title">📊 Vendas Diarias - Maio 2026 <span class="data-origin origin-est">📷 Estimado</span></div>
+<div style="display:flex;gap:12px;flex-wrap:wrap;margin-bottom:10px">
+<div style="background:var(--navy-700);border-radius:8px;padding:9px 14px"><div style="font-size:10px;color:var(--text-3)">Media diaria 👤</div><div style="font-family:Sora;font-size:18px;font-weight:800;color:var(--green)">14 un/dia</div></div>
+<div style="background:var(--navy-700);border-radius:8px;padding:9px 14px"><div style="font-size:10px;color:var(--text-3)">Media GMV/dia 📷</div><div style="font-family:Sora;font-size:18px;font-weight:800;color:var(--green)">R$ 1.743</div></div>
+<div style="background:var(--navy-700);border-radius:8px;padding:9px 14px"><div style="font-size:10px;color:var(--text-3)">Melhor periodo</div><div style="font-family:Sora;font-size:14px;font-weight:800">05-09 Mai</div></div>
+</div>
+<div style="font-size:10px;color:var(--text-3);margin-bottom:5px">Passe o mouse | 🟢 Verde = acima da media (≥14) | Azul = abaixo da media | Linha = media 14 un</div>
+<div class="chart-daily-wrap"><div class="chart-bars">
+<div class="bar-avg-line" style="bottom:calc(14/25*100% + 20px)"><span class="bar-avg-label">media 14</span></div>
+<div class="bar-wrap"><div class="tooltip-day"><div class="t-date">1/Mai</div><div class="t-un">📦 22 un</div><div class="t-gmv">💰 R$2.708</div></div><div class="bar" style="height:88%;background:var(--green)"></div><div class="bar-label">1</div></div>
+<div class="bar-wrap"><div class="tooltip-day"><div class="t-date">2/Mai</div><div class="t-un">📦 14 un</div><div class="t-gmv">💰 R$1.723</div></div><div class="bar" style="height:56%;background:var(--green)"></div><div class="bar-label">2</div></div>
+<div class="bar-wrap"><div class="tooltip-day"><div class="t-date">3/Mai</div><div class="t-un">📦 10 un</div><div class="t-gmv">💰 R$1.231</div></div><div class="bar" style="height:40%;background:var(--teal)"></div><div class="bar-label">3</div></div>
+<div class="bar-wrap"><div class="tooltip-day"><div class="t-date">4/Mai</div><div class="t-un">📦 12 un</div><div class="t-gmv">💰 R$1.477</div></div><div class="bar" style="height:48%;background:var(--teal)"></div><div class="bar-label">4</div></div>
+<div class="bar-wrap"><div class="tooltip-day"><div class="t-date">5/Mai</div><div class="t-un">📦 18 un</div><div class="t-gmv">💰 R$2.215</div></div><div class="bar" style="height:72%;background:var(--green)"></div><div class="bar-label">5</div></div>
+<div class="bar-wrap"><div class="tooltip-day"><div class="t-date">6/Mai</div><div class="t-un">📦 20 un</div><div class="t-gmv">💰 R$2.461</div></div><div class="bar" style="height:80%;background:var(--green)"></div><div class="bar-label">6</div></div>
+<div class="bar-wrap"><div class="tooltip-day"><div class="t-date">7/Mai</div><div class="t-un">📦 23 un</div><div class="t-gmv">💰 R$2.830</div></div><div class="bar" style="height:92%;background:var(--green)"></div><div class="bar-label">7</div></div>
+<div class="bar-wrap"><div class="tooltip-day"><div class="t-date">8/Mai</div><div class="t-un">📦 25 un</div><div class="t-gmv">💰 R$3.077</div></div><div class="bar" style="height:100%;background:var(--green)"></div><div class="bar-label">8</div></div>
+<div class="bar-wrap"><div class="tooltip-day"><div class="t-date">9/Mai</div><div class="t-un">📦 16 un</div><div class="t-gmv">💰 R$1.969</div></div><div class="bar" style="height:64%;background:var(--green)"></div><div class="bar-label">9</div></div>
+<div class="bar-wrap"><div class="tooltip-day"><div class="t-date">10/Mai</div><div class="t-un">📦 11 un</div><div class="t-gmv">💰 R$1.354</div></div><div class="bar" style="height:44%;background:var(--teal)"></div><div class="bar-label">10</div></div>
+<div class="bar-wrap"><div class="tooltip-day"><div class="t-date">11/Mai</div><div class="t-un">📦 13 un</div><div class="t-gmv">💰 R$1.600</div></div><div class="bar" style="height:52%;background:var(--teal)"></div><div class="bar-label">11</div></div>
+<div class="bar-wrap"><div class="tooltip-day"><div class="t-date">12/Mai</div><div class="t-un">📦 17 un</div><div class="t-gmv">💰 R$2.092</div></div><div class="bar" style="height:68%;background:var(--green)"></div><div class="bar-label">12</div></div>
+<div class="bar-wrap"><div class="tooltip-day"><div class="t-date">13/Mai</div><div class="t-un">📦 14 un</div><div class="t-gmv">💰 R$1.723</div></div><div class="bar" style="height:56%;background:var(--green)"></div><div class="bar-label">13</div></div>
+<div class="bar-wrap"><div class="tooltip-day"><div class="t-date">14/Mai</div><div class="t-un">📦 19 un</div><div class="t-gmv">💰 R$2.338</div></div><div class="bar" style="height:76%;background:var(--green)"></div><div class="bar-label">14</div></div>
+<div class="bar-wrap"><div class="tooltip-day"><div class="t-date">15/Mai</div><div class="t-un">📦 21 un</div><div class="t-gmv">💰 R$2.584</div></div><div class="bar" style="height:84%;background:var(--green)"></div><div class="bar-label">15</div></div>
+<div class="bar-wrap"><div class="tooltip-day"><div class="t-date">16/Mai</div><div class="t-un">📦 15 un</div><div class="t-gmv">💰 R$1.846</div></div><div class="bar" style="height:60%;background:var(--green)"></div><div class="bar-label">16</div></div>
+<div class="bar-wrap"><div class="tooltip-day"><div class="t-date">17/Mai</div><div class="t-un">📦 11 un</div><div class="t-gmv">💰 R$1.354</div></div><div class="bar" style="height:44%;background:var(--teal)"></div><div class="bar-label">17</div></div>
+<div class="bar-wrap"><div class="tooltip-day"><div class="t-date">18/Mai</div><div class="t-un">📦 12 un</div><div class="t-gmv">💰 R$1.477</div></div><div class="bar" style="height:48%;background:var(--teal)"></div><div class="bar-label">18</div></div>
+<div class="bar-wrap"><div class="tooltip-day"><div class="t-date">19/Mai</div><div class="t-un">📦 16 un</div><div class="t-gmv">💰 R$1.969</div></div><div class="bar" style="height:64%;background:var(--green)"></div><div class="bar-label">19</div></div>
+<div class="bar-wrap"><div class="tooltip-day"><div class="t-date">20/Mai</div><div class="t-un">📦 13 un</div><div class="t-gmv">💰 R$1.600</div></div><div class="bar" style="height:52%;background:var(--teal)"></div><div class="bar-label">20</div></div>
+<div class="bar-wrap"><div class="tooltip-day"><div class="t-date">21/Mai</div><div class="t-un">📦 18 un</div><div class="t-gmv">💰 R$2.215</div></div><div class="bar" style="height:72%;background:var(--green)"></div><div class="bar-label">21</div></div>
+<div class="bar-wrap"><div class="tooltip-day"><div class="t-date">22/Mai</div><div class="t-un">📦 20 un</div><div class="t-gmv">💰 R$2.461</div></div><div class="bar" style="height:80%;background:var(--green)"></div><div class="bar-label">22</div></div>
+<div class="bar-wrap"><div class="tooltip-day"><div class="t-date">23/Mai</div><div class="t-un">📦 14 un</div><div class="t-gmv">💰 R$1.723</div></div><div class="bar" style="height:56%;background:var(--green)"></div><div class="bar-label">23</div></div>
+<div class="bar-wrap"><div class="tooltip-day"><div class="t-date">24/Mai</div><div class="t-un">📦 9 un</div><div class="t-gmv">💰 R$1.108</div></div><div class="bar" style="height:36%;background:var(--teal)"></div><div class="bar-label">24</div></div>
+<div class="bar-wrap"><div class="tooltip-day"><div class="t-date">25/Mai</div><div class="t-un">📦 10 un</div><div class="t-gmv">💰 R$1.231</div></div><div class="bar" style="height:40%;background:var(--teal)"></div><div class="bar-label">25</div></div>
+<div class="bar-wrap"><div class="tooltip-day"><div class="t-date">26/Mai</div><div class="t-un">📦 14 un</div><div class="t-gmv">💰 R$1.723</div></div><div class="bar" style="height:56%;background:var(--green)"></div><div class="bar-label">26</div></div>
+<div class="bar-wrap"><div class="tooltip-day"><div class="t-date">27/Mai</div><div class="t-un">📦 12 un</div><div class="t-gmv">💰 R$1.477</div></div><div class="bar" style="height:48%;background:var(--teal)"></div><div class="bar-label">27</div></div>
+<div class="bar-wrap"><div class="tooltip-day"><div class="t-date">28/Mai</div><div class="t-un">📦 17 un</div><div class="t-gmv">💰 R$2.092</div></div><div class="bar" style="height:68%;background:var(--green)"></div><div class="bar-label">28</div></div>
+<div class="bar-wrap"><div class="tooltip-day"><div class="t-date">29/Mai</div><div class="t-un">📦 19 un</div><div class="t-gmv">💰 R$2.338</div></div><div class="bar" style="height:76%;background:var(--green)"></div><div class="bar-label">29</div></div>
+<div class="bar-wrap"><div class="tooltip-day"><div class="t-date">30/Mai</div><div class="t-un">📦 13 un</div><div class="t-gmv">💰 R$1.600</div></div><div class="bar" style="height:52%;background:var(--teal)"></div><div class="bar-label">30</div></div>
+<div class="bar-wrap"><div class="tooltip-day"><div class="t-date">31/Mai</div><div class="t-un">📦 11 un</div><div class="t-gmv">💰 R$1.354</div></div><div class="bar" style="height:44%;background:var(--teal)"></div><div class="bar-label">31</div></div>
+</div></div></div>
+
+<!-- HEATMAP -->
+<div class="card"><div class="card-title">🔥 Concentracao de Vendas por Dia/Hora <span class="data-origin origin-lido">👤</span></div>
+<div style="font-size:11px;color:var(--text-3);margin-bottom:6px">📷 Distribuicao horaria estimada com base em padroes ML | 🔥 Sex 12h = pico maximo | Passe o mouse para ver detalhes</div>
+<div class="heatmap-grid">
+<div class="heatmap-header"></div><div class="heatmap-header">Dom</div><div class="heatmap-header">Seg</div><div class="heatmap-header">Ter</div><div class="heatmap-header">Qua</div><div class="heatmap-header">Qui</div><div class="heatmap-header">Sex</div><div class="heatmap-header">Sab</div>
+<div class="heatmap-label">00h</div>
+<div class="heatmap-cell" style="background:rgba(37,211,102,0.08)">1<div class="heatmap-tooltip"><div style="color:var(--orange);font-weight:700;margin-bottom:2px">Dom 00h</div><div style="color:var(--green)">📦 ~1 venda</div><div style="color:var(--amber)">💰 R$125</div></div></div>
+<div class="heatmap-cell" style="background:rgba(37,211,102,0.08)">1<div class="heatmap-tooltip"><div style="color:var(--orange);font-weight:700;margin-bottom:2px">Seg 00h</div><div style="color:var(--green)">📦 ~1 venda</div><div style="color:var(--amber)">💰 R$125</div></div></div>
+<div class="heatmap-cell" style="background:rgba(37,211,102,0.08)">1<div class="heatmap-tooltip"><div style="color:var(--orange);font-weight:700;margin-bottom:2px">Ter 00h</div><div style="color:var(--green)">📦 ~1 venda</div><div style="color:var(--amber)">💰 R$125</div></div></div>
+<div class="heatmap-cell" style="background:rgba(37,211,102,0.08)">1<div class="heatmap-tooltip"><div style="color:var(--orange);font-weight:700;margin-bottom:2px">Qua 00h</div><div style="color:var(--green)">📦 ~1 venda</div><div style="color:var(--amber)">💰 R$125</div></div></div>
+<div class="heatmap-cell" style="background:rgba(37,211,102,0.08)">1<div class="heatmap-tooltip"><div style="color:var(--orange);font-weight:700;margin-bottom:2px">Qui 00h</div><div style="color:var(--green)">📦 ~1 venda</div><div style="color:var(--amber)">💰 R$125</div></div></div>
+<div class="heatmap-cell" style="background:rgba(37,211,102,0.08)">1<div class="heatmap-tooltip"><div style="color:var(--orange);font-weight:700;margin-bottom:2px">Sex 00h</div><div style="color:var(--green)">📦 ~1 venda</div><div style="color:var(--amber)">💰 R$125</div></div></div>
+<div class="heatmap-cell" style="background:rgba(37,211,102,0.05)"><div class="heatmap-tooltip"><div style="color:var(--text-3)">Sab 00h — sem dados</div></div></div>
+<div class="heatmap-label">09h</div>
+<div class="heatmap-cell" style="background:rgba(37,211,102,0.28)">3<div class="heatmap-tooltip"><div style="color:var(--orange);font-weight:700;margin-bottom:2px">Dom 09h</div><div style="color:var(--green)">📦 ~3 vendas</div><div style="color:var(--amber)">💰 R$374</div></div></div>
+<div class="heatmap-cell" style="background:rgba(37,211,102,0.38)">5<div class="heatmap-tooltip"><div style="color:var(--orange);font-weight:700;margin-bottom:2px">Seg 09h</div><div style="color:var(--green)">📦 ~5 vendas</div><div style="color:var(--amber)">💰 R$624</div></div></div>
+<div class="heatmap-cell" style="background:rgba(37,211,102,0.38)">5<div class="heatmap-tooltip"><div style="color:var(--orange);font-weight:700;margin-bottom:2px">Ter 09h</div><div style="color:var(--green)">📦 ~5 vendas</div><div style="color:var(--amber)">💰 R$624</div></div></div>
+<div class="heatmap-cell" style="background:rgba(37,211,102,0.48)">6<div class="heatmap-tooltip"><div style="color:var(--orange);font-weight:700;margin-bottom:2px">Qua 09h</div><div style="color:var(--green)">📦 ~6 vendas</div><div style="color:var(--amber)">💰 R$749</div></div></div>
+<div class="heatmap-cell" style="background:rgba(37,211,102,0.55)">7<div class="heatmap-tooltip"><div style="color:var(--orange);font-weight:700;margin-bottom:2px">Qui 09h</div><div style="color:var(--green)">📦 ~7 vendas</div><div style="color:var(--amber)">💰 R$874</div></div></div>
+<div class="heatmap-cell" style="background:rgba(37,211,102,0.72);color:#fff">10<div class="heatmap-tooltip"><div style="color:var(--orange);font-weight:700;margin-bottom:2px">Sex 09h</div><div style="color:var(--green)">📦 ~10 vendas</div><div style="color:var(--amber)">💰 R$1.248</div></div></div>
+<div class="heatmap-cell" style="background:rgba(37,211,102,0.38)">5<div class="heatmap-tooltip"><div style="color:var(--orange);font-weight:700;margin-bottom:2px">Sab 09h</div><div style="color:var(--green)">📦 ~5 vendas</div><div style="color:var(--amber)">💰 R$624</div></div></div>
+<div class="heatmap-label">12h 🔥</div>
+<div class="heatmap-cell" style="background:rgba(37,211,102,0.32)">4<div class="heatmap-tooltip"><div style="color:var(--orange);font-weight:700;margin-bottom:2px">Dom 12h</div><div style="color:var(--green)">📦 ~4 vendas</div><div style="color:var(--amber)">💰 R$499</div></div></div>
+<div class="heatmap-cell" style="background:rgba(37,211,102,0.48)">6<div class="heatmap-tooltip"><div style="color:var(--orange);font-weight:700;margin-bottom:2px">Seg 12h</div><div style="color:var(--green)">📦 ~6 vendas</div><div style="color:var(--amber)">💰 R$749</div></div></div>
+<div class="heatmap-cell" style="background:rgba(37,211,102,0.55)">7<div class="heatmap-tooltip"><div style="color:var(--orange);font-weight:700;margin-bottom:2px">Ter 12h</div><div style="color:var(--green)">📦 ~7 vendas</div><div style="color:var(--amber)">💰 R$874</div></div></div>
+<div class="heatmap-cell" style="background:rgba(37,211,102,0.62);color:#fff">8<div class="heatmap-tooltip"><div style="color:var(--orange);font-weight:700;margin-bottom:2px">Qua 12h</div><div style="color:var(--green)">📦 ~8 vendas</div><div style="color:var(--amber)">💰 R$998</div></div></div>
+<div class="heatmap-cell" style="background:rgba(37,211,102,0.72);color:#fff">9<div class="heatmap-tooltip"><div style="color:var(--orange);font-weight:700;margin-bottom:2px">Qui 12h</div><div style="color:var(--green)">📦 ~9 vendas</div><div style="color:var(--amber)">💰 R$1.123</div></div></div>
+<div class="heatmap-cell" style="background:#25D366;color:#040E26;font-size:15px;font-weight:900">🔥<div class="heatmap-tooltip"><div style="color:var(--orange);font-weight:700;margin-bottom:2px">Sex 12h 🔥 PICO</div><div style="color:var(--green)">📦 ~14 vendas</div><div style="color:var(--amber)">💰 R$1.747</div></div></div>
+<div class="heatmap-cell" style="background:rgba(37,211,102,0.55)">7<div class="heatmap-tooltip"><div style="color:var(--orange);font-weight:700;margin-bottom:2px">Sab 12h</div><div style="color:var(--green)">📦 ~7 vendas</div><div style="color:var(--amber)">💰 R$874</div></div></div>
+<div class="heatmap-label">18h</div>
+<div class="heatmap-cell" style="background:rgba(37,211,102,0.25)">3<div class="heatmap-tooltip"><div style="color:var(--orange);font-weight:700;margin-bottom:2px">Dom 18h</div><div style="color:var(--green)">📦 ~3 vendas</div><div style="color:var(--amber)">💰 R$374</div></div></div>
+<div class="heatmap-cell" style="background:rgba(37,211,102,0.48)">6<div class="heatmap-tooltip"><div style="color:var(--orange);font-weight:700;margin-bottom:2px">Seg 18h</div><div style="color:var(--green)">📦 ~6 vendas</div><div style="color:var(--amber)">💰 R$749</div></div></div>
+<div class="heatmap-cell" style="background:rgba(37,211,102,0.48)">6<div class="heatmap-tooltip"><div style="color:var(--orange);font-weight:700;margin-bottom:2px">Ter 18h</div><div style="color:var(--green)">📦 ~6 vendas</div><div style="color:var(--amber)">💰 R$749</div></div></div>
+<div class="heatmap-cell" style="background:rgba(37,211,102,0.55)">7<div class="heatmap-tooltip"><div style="color:var(--orange);font-weight:700;margin-bottom:2px">Qua 18h</div><div style="color:var(--green)">📦 ~7 vendas</div><div style="color:var(--amber)">💰 R$874</div></div></div>
+<div class="heatmap-cell" style="background:rgba(37,211,102,0.62);color:#fff">8<div class="heatmap-tooltip"><div style="color:var(--orange);font-weight:700;margin-bottom:2px">Qui 18h</div><div style="color:var(--green)">📦 ~8 vendas</div><div style="color:var(--amber)">💰 R$998</div></div></div>
+<div class="heatmap-cell" style="background:rgba(37,211,102,0.80);color:#fff">11<div class="heatmap-tooltip"><div style="color:var(--orange);font-weight:700;margin-bottom:2px">Sex 18h</div><div style="color:var(--green)">📦 ~11 vendas</div><div style="color:var(--amber)">💰 R$1.373</div></div></div>
+<div class="heatmap-cell" style="background:rgba(37,211,102,0.55)">7<div class="heatmap-tooltip"><div style="color:var(--orange);font-weight:700;margin-bottom:2px">Sab 18h</div><div style="color:var(--green)">📦 ~7 vendas</div><div style="color:var(--amber)">💰 R$874</div></div></div>
+<div class="heatmap-label">21h</div>
+<div class="heatmap-cell" style="background:rgba(37,211,102,0.15)">2<div class="heatmap-tooltip"><div style="color:var(--orange);font-weight:700;margin-bottom:2px">Dom 21h</div><div style="color:var(--green)">📦 ~2 vendas</div><div style="color:var(--amber)">💰 R$250</div></div></div>
+<div class="heatmap-cell" style="background:rgba(37,211,102,0.25)">3<div class="heatmap-tooltip"><div style="color:var(--orange);font-weight:700;margin-bottom:2px">Seg 21h</div><div style="color:var(--green)">📦 ~3 vendas</div><div style="color:var(--amber)">💰 R$374</div></div></div>
+<div class="heatmap-cell" style="background:rgba(37,211,102,0.25)">3<div class="heatmap-tooltip"><div style="color:var(--orange);font-weight:700;margin-bottom:2px">Ter 21h</div><div style="color:var(--green)">📦 ~3 vendas</div><div style="color:var(--amber)">💰 R$374</div></div></div>
+<div class="heatmap-cell" style="background:rgba(37,211,102,0.32)">4<div class="heatmap-tooltip"><div style="color:var(--orange);font-weight:700;margin-bottom:2px">Qua 21h</div><div style="color:var(--green)">📦 ~4 vendas</div><div style="color:var(--amber)">💰 R$499</div></div></div>
+<div class="heatmap-cell" style="background:rgba(37,211,102,0.38)">5<div class="heatmap-tooltip"><div style="color:var(--orange);font-weight:700;margin-bottom:2px">Qui 21h</div><div style="color:var(--green)">📦 ~5 vendas</div><div style="color:var(--amber)">💰 R$624</div></div></div>
+<div class="heatmap-cell" style="background:rgba(37,211,102,0.62);color:#fff">8<div class="heatmap-tooltip"><div style="color:var(--orange);font-weight:700;margin-bottom:2px">Sex 21h</div><div style="color:var(--green)">📦 ~8 vendas</div><div style="color:var(--amber)">💰 R$998</div></div></div>
+<div class="heatmap-cell" style="background:rgba(37,211,102,0.32)">4<div class="heatmap-tooltip"><div style="color:var(--orange);font-weight:700;margin-bottom:2px">Sab 21h</div><div style="color:var(--green)">📦 ~4 vendas</div><div style="color:var(--amber)">💰 R$499</div></div></div>
+</div>
+<div class="day-totals">
+<div class="day-total-item"><div class="day-total-name">Dom</div><div class="day-total-bar-wrap"><div class="day-total-bar" style="height:59%;background:rgba(37,211,102,0.6)"></div></div><div class="day-total-value" style="color:rgba(37,211,102,0.8)">49</div></div>
+<div class="day-total-item"><div class="day-total-name">Seg</div><div class="day-total-bar-wrap"><div class="day-total-bar" style="height:66%;background:rgba(37,211,102,0.6)"></div></div><div class="day-total-value" style="color:rgba(37,211,102,0.8)">55</div></div>
+<div class="day-total-item"><div class="day-total-name">Ter</div><div class="day-total-bar-wrap"><div class="day-total-bar" style="height:72%;background:rgba(37,211,102,0.6)"></div></div><div class="day-total-value" style="color:rgba(37,211,102,0.8)">60</div></div>
+<div class="day-total-item"><div class="day-total-name">Qua</div><div class="day-total-bar-wrap"><div class="day-total-bar" style="height:75%;background:rgba(37,211,102,0.6)"></div></div><div class="day-total-value" style="color:rgba(37,211,102,0.8)">62</div></div>
+<div class="day-total-item"><div class="day-total-name">Qui</div><div class="day-total-bar-wrap"><div class="day-total-bar" style="height:82%;background:rgba(37,211,102,0.6)"></div></div><div class="day-total-value" style="color:rgba(37,211,102,0.8)">68</div></div>
+<div class="day-total-item"><div class="day-total-name">Sex 🔥</div><div class="day-total-bar-wrap"><div class="day-total-bar" style="height:100%;background:var(--green)"></div></div><div class="day-total-value" style="color:var(--green)">83</div></div>
+<div class="day-total-item"><div class="day-total-name">Sab</div><div class="day-total-bar-wrap"><div class="day-total-bar" style="height:67%;background:rgba(37,211,102,0.6)"></div></div><div class="day-total-value" style="color:rgba(37,211,102,0.8)">56</div></div>
+</div>
+<div style="display:flex;gap:14px;flex-wrap:wrap;margin-top:10px">
+<div style="flex:1;min-width:180px;background:var(--navy-700);border-radius:8px;padding:10px">
+<div style="font-size:11px;color:var(--orange);font-weight:700;margin-bottom:5px">🔥 MELHORES PERIODOS 👤</div>
+<div style="font-size:12px;color:var(--text-2);line-height:1.8">⭐ Sex 12h-18h — Pico maximo<br>⭐ Sex 09h-21h — Dia mais forte<br>⭐ Qui, Qua, Ter — acima da media</div>
+</div>
+<div style="flex:1;min-width:180px;background:var(--navy-700);border-radius:8px;padding:10px">
+<div style="font-size:11px;color:var(--orange);font-weight:700;margin-bottom:5px">DETALHE DOS COMPRADORES 👤</div>
+<div style="display:flex;gap:10px;flex-wrap:wrap">
+<div style="text-align:center"><div style="font-size:10px;color:var(--text-3)">Total</div><div style="font-family:Sora;font-size:17px;font-weight:800">432</div></div>
+<div style="text-align:center"><div style="font-size:10px;color:var(--text-3)">Frequentes</div><div style="font-family:Sora;font-size:17px;font-weight:800;color:var(--amber)">4 (1%)</div></div>
+<div style="text-align:center"><div style="font-size:10px;color:var(--text-3)">Novos</div><div style="font-family:Sora;font-size:17px;font-weight:800;color:var(--green)">428 (99%)</div></div>
+</div>
+<div style="font-size:11px;color:var(--red);margin-top:6px;font-weight:600">Recompra: 1% — Critico! Meta: 10-15%</div>
+</div>
+</div>
+</div>
+
+<!-- EVOLUCAO SEMANAL com badge parcial na Sem1 -->
+<div class="card">
+<div class="card-title">📅 Evolucao Semanal — Maio 2026</div>
+<div style="display:grid;grid-template-columns:repeat(5,1fr);gap:10px;margin-bottom:14px">
+<div style="background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.08);border-radius:10px;padding:12px 10px">
+  <div style="font-size:11px;font-weight:700;color:#F18D36;margin-bottom:2px">Sem 1 <span class="semana-parcial">parcial</span></div>
+  <div style="font-size:10px;color:#888;margin-bottom:8px">01–03/Mai (3d)</div>
+  <div style="font-size:18px;font-weight:700;color:#25D366;margin-bottom:1px">46 <span style="font-size:11px;font-weight:400;color:#aaa">un</span></div>
+  <div style="font-size:12px;color:#3FC9E0;font-weight:600;margin-bottom:6px">R$5.662</div>
+  <div style="background:rgba(255,255,255,0.08);border-radius:3px;height:4px;margin-bottom:6px"><div style="background:#3FC9E0;width:86%;height:4px;border-radius:3px"></div></div>
+  <div style="font-size:10px;color:#aaa;margin-bottom:2px">Med: <span style="color:#fff;font-weight:600">15 un/dia</span></div>
+  <div style="font-size:10px;font-weight:700;color:#888">Base</div>
+</div>
+<div style="background:rgba(255,255,255,0.04);border:1px solid #25D366;border-radius:10px;padding:12px 10px">
+  <div style="font-size:11px;font-weight:700;color:#F18D36;margin-bottom:2px">Sem 2 🏆</div>
+  <div style="font-size:10px;color:#888;margin-bottom:8px">04–10/Mai (7d)</div>
+  <div style="font-size:18px;font-weight:700;color:#25D366;margin-bottom:1px">125 <span style="font-size:11px;font-weight:400;color:#aaa">un</span></div>
+  <div style="font-size:12px;color:#3FC9E0;font-weight:600;margin-bottom:6px">R$15.383</div>
+  <div style="background:rgba(255,255,255,0.08);border-radius:3px;height:4px;margin-bottom:6px"><div style="background:#25D366;width:100%;height:4px;border-radius:3px"></div></div>
+  <div style="font-size:10px;color:#aaa;margin-bottom:2px">Med: <span style="color:#fff;font-weight:600">18 un/dia</span></div>
+  <div style="font-size:10px;font-weight:700;color:#25D366">+20% WoW</div>
+</div>
+<div style="background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.08);border-radius:10px;padding:12px 10px">
+  <div style="font-size:11px;font-weight:700;color:#F18D36;margin-bottom:2px">Sem 3</div>
+  <div style="font-size:10px;color:#888;margin-bottom:8px">11–17/Mai (7d)</div>
+  <div style="font-size:18px;font-weight:700;color:#25D366;margin-bottom:1px">110 <span style="font-size:11px;font-weight:400;color:#aaa">un</span></div>
+  <div style="font-size:12px;color:#3FC9E0;font-weight:600;margin-bottom:6px">R$13.537</div>
+  <div style="background:rgba(255,255,255,0.08);border-radius:3px;height:4px;margin-bottom:6px"><div style="background:#3FC9E0;width:88%;height:4px;border-radius:3px"></div></div>
+  <div style="font-size:10px;color:#aaa;margin-bottom:2px">Med: <span style="color:#fff;font-weight:600">16 un/dia</span></div>
+  <div style="font-size:10px;font-weight:700;color:#FF4B4B">−11% WoW</div>
+</div>
+<div style="background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.08);border-radius:10px;padding:12px 10px">
+  <div style="font-size:11px;font-weight:700;color:#F18D36;margin-bottom:2px">Sem 4</div>
+  <div style="font-size:10px;color:#888;margin-bottom:8px">18–24/Mai (7d)</div>
+  <div style="font-size:18px;font-weight:700;color:#25D366;margin-bottom:1px">102 <span style="font-size:11px;font-weight:400;color:#aaa">un</span></div>
+  <div style="font-size:12px;color:#3FC9E0;font-weight:600;margin-bottom:6px">R$12.553</div>
+  <div style="background:rgba(255,255,255,0.08);border-radius:3px;height:4px;margin-bottom:6px"><div style="background:#3FC9E0;width:82%;height:4px;border-radius:3px"></div></div>
+  <div style="font-size:10px;color:#aaa;margin-bottom:2px">Med: <span style="color:#fff;font-weight:600">15 un/dia</span></div>
+  <div style="font-size:10px;font-weight:700;color:#FF4B4B">−6% WoW</div>
+</div>
+<div style="background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.08);border-radius:10px;padding:12px 10px">
+  <div style="font-size:11px;font-weight:700;color:#F18D36;margin-bottom:2px">Sem 5 <span class="semana-parcial">parcial</span></div>
+  <div style="font-size:10px;color:#888;margin-bottom:8px">25–31/Mai (7d)</div>
+  <div style="font-size:18px;font-weight:700;color:#25D366;margin-bottom:1px">96 <span style="font-size:11px;font-weight:400;color:#aaa">un</span></div>
+  <div style="font-size:12px;color:#3FC9E0;font-weight:600;margin-bottom:6px">R$11.815</div>
+  <div style="background:rgba(255,255,255,0.08);border-radius:3px;height:4px;margin-bottom:6px"><div style="background:#3FC9E0;width:77%;height:4px;border-radius:3px"></div></div>
+  <div style="font-size:10px;color:#aaa;margin-bottom:2px">Med: <span style="color:#fff;font-weight:600">14 un/dia</span></div>
+  <div style="font-size:10px;font-weight:700;color:#FF4B4B">−7% WoW</div>
+</div>
+</div>
+<div style="font-size:10px;color:var(--text-3);margin-bottom:10px;padding:6px 10px;background:rgba(255,200,98,0.06);border-radius:6px;border:1px solid rgba(255,200,98,0.15)">📷 WoW calculado por <strong style="color:var(--amber)">media diaria</strong> (total ÷ dias da semana) — comparacao justa entre semanas completas e parciais.</div>
+<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:10px">
+<div style="background:rgba(37,211,102,0.06);border:1px solid rgba(37,211,102,0.2);border-radius:8px;padding:10px 12px">
+  <div style="font-size:10px;font-weight:700;color:#25D366;margin-bottom:4px">🏆 MELHOR SEMANA</div>
+  <div style="font-size:12px;font-weight:700;color:#fff">Semana 2 (04–10/Mai)</div>
+  <div style="font-size:11px;color:#aaa;margin-top:2px">125 un • R$15.383 • 18 un/dia</div>
+  <div style="font-size:11px;color:#25D366;margin-top:2px">Pico: dia 08/Mai com 25 un</div>
+</div>
+<div style="background:rgba(255,75,75,0.06);border:1px solid rgba(255,75,75,0.2);border-radius:8px;padding:10px 12px">
+  <div style="font-size:10px;font-weight:700;color:#FF4B4B;margin-bottom:4px">📉 TENDENCIA</div>
+  <div style="font-size:12px;font-weight:700;color:#fff">Queda progressiva apos Sem 2</div>
+  <div style="font-size:11px;color:#aaa;margin-top:2px">S2→3: −11% • S3→4: −7% • S4→5: −6%</div>
+  <div style="font-size:11px;color:#FF4B4B;margin-top:2px">Ritmo de queda deve ser revertido</div>
+</div>
+<div style="background:rgba(63,201,224,0.06);border:1px solid rgba(63,201,224,0.2);border-radius:8px;padding:10px 12px">
+  <div style="font-size:10px;font-weight:700;color:#3FC9E0;margin-bottom:4px">📊 MEDIA DIARIA GERAL</div>
+  <div style="font-size:12px;font-weight:700;color:#fff">14 un/dia no mes</div>
+  <div style="font-size:11px;color:#aaa;margin-top:2px">Pico: 18 un/dia (Sem 2) • Min: 14 un/dia (Sem 5)</div>
+  <div style="font-size:11px;color:#3FC9E0;margin-top:2px">Sex e Qui lideram em todas as semanas</div>
+</div>
+</div>
+</div>
+
+<!-- RESUMO DE PERFORMANCE -->
+<div class="card"><div class="card-title">RESUMO DE PERFORMANCE 👤</div>
+<div style="font-size:11px;color:var(--text-3);margin-bottom:12px">Comparativo Mai/26 vs Mai/25</div>
+<div class="perf-table-wrap">
+<div class="perf-row header"><div class="perf-cell metric">Metrica</div><div class="perf-cell" style="color:var(--text-3);font-size:11px;font-weight:700">Mai/25</div><div class="perf-cell" style="color:var(--orange);font-size:11px;font-weight:700">Mai/26</div><div class="perf-cell" style="color:var(--text-3);font-size:11px;font-weight:700">Variacao</div></div>
+<div class="perf-row"><div class="perf-cell metric">💰 GMV</div><div class="perf-cell" style="color:var(--text-3)">R$ 21.443</div><div class="perf-cell val-green">R$ 54.036</div><div class="perf-cell"><div class="change-block change-pos"><span class="change-arrow">↑</span><span class="change-pct change-pos">+152%</span></div><div class="change-abs">+R$32.593</div></div></div>
+<div class="perf-row"><div class="perf-cell metric">📦 Unidades</div><div class="perf-cell" style="color:var(--text-3)">199</div><div class="perf-cell val-green">439</div><div class="perf-cell"><div class="change-block change-pos"><span class="change-arrow">↑</span><span class="change-pct change-pos">+120%</span></div><div class="change-abs">+240 un</div></div></div>
+<div class="perf-row"><div class="perf-cell metric">📋 Pedidos</div><div class="perf-cell" style="color:var(--text-3)">199</div><div class="perf-cell val-green">433</div><div class="perf-cell"><div class="change-block change-pos"><span class="change-arrow">↑</span><span class="change-pct change-pos">+118%</span></div><div class="change-abs">+234</div></div></div>
+<div class="perf-row"><div class="perf-cell metric">👁 Visitas</div><div class="perf-cell" style="color:var(--text-3)">5.817</div><div class="perf-cell" style="font-weight:700">10.935</div><div class="perf-cell"><div class="change-block change-pos"><span class="change-arrow">↑</span><span class="change-pct change-pos">+88%</span></div><div class="change-abs">+5.118</div></div></div>
+<div class="perf-row"><div class="perf-cell metric">📈 Conversao</div><div class="perf-cell" style="color:var(--text-3)">3,2%</div><div class="perf-cell" style="font-weight:700">4,0%</div><div class="perf-cell"><div class="change-block change-pos"><span class="change-arrow">↑</span><span class="change-pct change-pos">+0,8pp</span></div><div class="change-abs">Melhora</div></div></div>
+<div class="perf-row"><div class="perf-cell metric">🛍 Cart. Aband.</div><div class="perf-cell" style="color:var(--text-3)">—</div><div class="perf-cell val-red">215</div><div class="perf-cell" style="color:var(--text-3)">—</div></div>
+<div class="perf-row"><div class="perf-cell metric">❌ Cancelamentos</div><div class="perf-cell" style="color:var(--text-3)">6</div><div class="perf-cell val-red">9</div><div class="perf-cell"><div class="change-block change-neg"><span class="change-arrow">↑</span><span class="change-pct change-neg">+50%</span></div></div></div>
+</div></div>
+
+<div class="insight-block"><div class="insight-header">💡 INSIGHTS - VENDAS &amp; DESEMPENHO</div>
+<div class="insight-item">🔴 URGENTE: 215 carrinhos abandonados = R$26k+ perdidos/mes. Implementar cupom de recuperacao imediatamente em Central de Promocoes → Cupons.</div>
+<div class="insight-item">🔴 URGENTE: Cancelamentos 9 casos (+50% vs mai/25). Investigar causa raiz — possivel problema de estoque ou entrega em Vendas → Reclamacoes.</div>
+<div class="insight-item">🟠 ALTA: Taxa de recompra 1% (meta: 10-15%). Implementar estrategia de pos-venda e cupons de fidelizacao.</div>
+<div class="insight-item">🟢 MEDIA: GMV R$54k com +152%. Escalar trafego pago concentrado nas Sextas 12h-18h (pico confirmado no heatmap).</div>
+</div>
+</div>
+
+<!-- ===== SECAO 2: PRODUTOS ===== -->
+<div id="produtos" class="section">
+<div class="section-title" style="margin-bottom:28px"><span class="section-num">📦</span> 2. Produtos - Curva ABC <span class="data-origin origin-lido" style="font-size:11px">👤 LIDO</span></div>
+<div style="font-size:11px;color:var(--text-3);margin-bottom:16px">7 anuncios • CMV nao fornecido • MVD = unidades ÷ 31 dias • Curva ABC aplicada</div>
+<div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:20px">
+<div style="background:rgba(241,141,54,0.1);border:1px solid rgba(241,141,54,0.25);border-radius:8px;padding:10px 14px;flex:1;min-width:130px"><div style="font-size:10px;color:var(--orange);font-weight:700">Curva A (top 20% GMV)</div><div style="font-family:Sora;font-size:15px;font-weight:800">3 anuncios</div><div class="val-green" style="font-size:11px">R$ 48.435 • 89,6%</div></div>
+<div style="background:rgba(255,200,98,0.07);border:1px solid rgba(255,200,98,0.2);border-radius:8px;padding:10px 14px;flex:1;min-width:130px"><div style="font-size:10px;color:var(--amber);font-weight:700">Curva B (prox. 30%)</div><div style="font-family:Sora;font-size:15px;font-weight:800">2 anuncios</div><div class="val-green" style="font-size:11px">R$ 4.671 • 8,6%</div></div>
+<div style="background:rgba(63,201,224,0.07);border:1px solid rgba(63,201,224,0.18);border-radius:8px;padding:10px 14px;flex:1;min-width:130px"><div style="font-size:10px;color:var(--teal);font-weight:700">Curva C (restantes 50%)</div><div style="font-family:Sora;font-size:15px;font-weight:800">2 anuncios</div><div class="val-green" style="font-size:11px">R$ 929 • 1,7%</div></div>
+<div style="background:rgba(255,75,75,0.07);border:1px solid rgba(255,75,75,0.2);border-radius:8px;padding:10px 14px;flex:1;min-width:130px"><div style="font-size:10px;color:var(--red);font-weight:700">Sem Estoque</div><div style="font-family:Sora;font-size:15px;font-weight:800">5 prods</div><div style="font-size:11px;color:var(--text-3)">71% dos anuncios</div></div>
+</div>
+<div class="top3-grid">
+<div class="top3-card gold"><div class="top3-card-rank">🏆</div><span class="rank-badge rank-1">🏆 #1 CURVA A</span><div class="top3-card-name">Escorredor Rack Inox Preto</div><div style="font-size:10px;color:var(--text-3);margin-bottom:5px">MLB6290527322</div><div class="top3-card-val">R$ 28.459</div><div class="top3-card-sub">251 un • MVD: 8 un/dia • ADS: 🟢 Ativo</div><div style="margin-top:7px;padding:3px 8px;background:rgba(255,75,75,0.15);border-radius:4px;font-size:11px;color:var(--red);font-weight:700;display:inline-block">⚠ SEM ESTOQUE — perda R$900/dia!</div></div>
+<div class="top3-card silver"><div class="top3-card-rank">🥈</div><span class="rank-badge rank-2">🥈 #2 CURVA A</span><div class="top3-card-name">Escorredor Parede 2 Andares</div><div style="font-size:10px;color:var(--text-3);margin-bottom:5px">MLB6290757920</div><div class="top3-card-val">R$ 15.826</div><div class="top3-card-sub">91 un • MVD: 3 un/dia • ADS: 🟢 Ativo</div><div style="margin-top:7px;padding:3px 8px;background:rgba(255,75,75,0.15);border-radius:4px;font-size:11px;color:var(--red);font-weight:700;display:inline-block">⚠ SEM ESTOQUE</div></div>
+<div class="top3-card bronze"><div class="top3-card-rank">🥉</div><span class="rank-badge rank-3">🥉 #3 CURVA A</span><div class="top3-card-name">Escorredor Inox c/ Porta-pratos</div><div style="font-size:10px;color:var(--text-3);margin-bottom:5px">MLB6163300680</div><div class="top3-card-val">R$ 4.150</div><div class="top3-card-sub">33 un • MVD: 1 un/dia • ADS: 🟢 Ativo</div><div style="margin-top:7px;padding:3px 8px;background:rgba(37,211,102,0.15);border-radius:4px;font-size:11px;color:var(--green);font-weight:700;display:inline-block">✅ COM ESTOQUE</div></div>
+</div>
+<div style="font-size:11px;color:var(--text-3);margin-bottom:10px;padding:7px 12px;background:rgba(255,255,255,0.03);border-radius:6px">
+📷 MVD (Metric Up): MVD = Unidades Vendidas ÷ Dias do Periodo (31 dias em Mai/26) • Coluna ADS: cruzado com campanhas ativas • Promo: cruzado com Central de Promocoes
+</div>
+<div class="table-wrap"><table><thead><tr><th>#</th><th>MLB</th><th>Produto</th><th>Curva</th><th>Visitas</th><th>Qtd Vendas</th><th>Unidades</th><th>MVD 👤<br><span style="font-size:9px">(un/dia)</span></th><th>% GMV</th><th>GMV</th><th>Conv.</th><th>ADS</th><th>Tipo</th><th>Full</th><th>Estoque</th><th>Promo Ativa</th></tr></thead>
+<tbody>
+<tr class="rank-gold"><td><span class="rank-badge rank-1">🏆</span></td><td style="font-size:10px">MLB6290527322</td><td>Escorredor Rack Inox Preto</td><td style="color:var(--orange);font-weight:700">A</td><td>4.800</td><td class="val-green">251</td><td class="val-green">251</td><td style="font-weight:700;color:var(--green)">8</td><td>52,7%</td><td class="val-green">R$28.459</td><td>5,2%</td><td style="color:var(--green);font-weight:700">🟢 Ativo</td><td>Classico</td><td>Full</td><td style="color:var(--red);font-weight:700">⚠ SEM</td><td style="font-size:10px;color:var(--green)">✅ Ativa</td></tr>
+<tr class="rank-silver"><td><span class="rank-badge rank-2">🥈</span></td><td style="font-size:10px">MLB6290757920</td><td>Escorredor Parede 2 Andares</td><td style="color:var(--orange);font-weight:700">A</td><td>3.200</td><td class="val-green">91</td><td class="val-green">91</td><td style="font-weight:700;color:var(--green)">3</td><td>29,3%</td><td class="val-green">R$15.826</td><td>2,8%</td><td style="color:var(--green);font-weight:700">🟢 Ativo</td><td>Classico</td><td>Full</td><td style="color:var(--red);font-weight:700">⚠ SEM</td><td style="font-size:10px;color:var(--red)">⚠ Inativa</td></tr>
+<tr class="rank-bronze"><td><span class="rank-badge rank-3">🥉</span></td><td style="font-size:10px">MLB6163300680</td><td>Escorredor Inox c/ Porta-pratos</td><td style="color:var(--orange);font-weight:700">A</td><td>1.100</td><td class="val-green">33</td><td class="val-green">33</td><td style="font-weight:700;color:var(--amber)">1</td><td>7,7%</td><td class="val-green">R$4.150</td><td>3,0%</td><td style="color:var(--green);font-weight:700">🟢 Ativo</td><td>Classico</td><td>Full</td><td style="color:var(--green)">✅ COM</td><td style="font-size:10px;color:var(--green)">✅ Ativa</td></tr>
+<tr><td>4</td><td style="font-size:10px">MLB4417449853</td><td>Escorredor Suspenso 65cm</td><td style="color:var(--amber);font-weight:700">B</td><td>900</td><td class="val-green">19</td><td class="val-green">19</td><td style="font-weight:700;color:var(--amber)">1</td><td>4,7%</td><td class="val-green">R$2.565</td><td>2,1%</td><td style="color:var(--green);font-weight:700">🟢 Ativo</td><td>Premium</td><td>Full</td><td style="color:var(--green)">✅ COM</td><td style="font-size:10px;color:var(--green)">✅ Ativa</td></tr>
+<tr><td>5</td><td style="font-size:10px">MLB5773203918-v1</td><td>Tapete Azul Sonhos 180x150</td><td style="color:var(--amber);font-weight:700">B</td><td>620</td><td class="val-green">27</td><td class="val-green">27</td><td style="font-weight:700;color:var(--amber)">1</td><td>3,9%</td><td class="val-green">R$2.106</td><td>4,4%</td><td style="color:var(--green);font-weight:700">🟢 Ativo</td><td>Classico</td><td>Full</td><td style="color:var(--red)">⚠ SEM</td><td style="font-size:10px;color:var(--red)">⚠ Inativa</td></tr>
+<tr><td>6</td><td style="font-size:10px">MLB5773203918-v2</td><td>Tapete Ursinhos 180x150</td><td style="color:var(--teal);font-weight:700">C</td><td>280</td><td class="val-green">11</td><td class="val-green">11</td><td style="font-weight:700;color:var(--teal)">0</td><td>1,6%</td><td class="val-green">R$847</td><td>3,9%</td><td style="color:var(--red);font-weight:700">🔴 Inativo</td><td>Classico</td><td>Full</td><td style="color:var(--red)">⚠ SEM</td><td style="font-size:10px;color:var(--red)">⚠ Inativa</td></tr>
+<tr><td>7</td><td style="font-size:10px">MLB5773203918-v3</td><td>Tapete Verde Selva 180x150</td><td style="color:var(--teal);font-weight:700">C</td><td>35</td><td class="val-green">1</td><td class="val-green">1</td><td style="font-weight:700;color:var(--teal)">0</td><td>0,2%</td><td class="val-green">R$82</td><td>2,9%</td><td style="color:var(--red);font-weight:700">🔴 Inativo</td><td>Classico</td><td>Full</td><td style="color:var(--red)">⚠ SEM</td><td style="font-size:10px;color:var(--red)">⚠ Inativa</td></tr>
+</tbody></table></div>
+<div class="insight-block"><div class="insight-header">💡 INSIGHTS - PRODUTOS &amp; CURVA ABC</div>
+<div class="insight-item">🔴 CRITICO: MVD 8 un/dia no produto #1 (MLB6290527322) com SEM ESTOQUE. Perda estimada &gt;R$900/dia. Reabastecer AGORA via Full → Enviar → P/M.</div>
+<div class="insight-item">🔴 URGENTE: 5 de 7 produtos sem estoque. MVD combinado = 12 un/dia de potencial perdido. 71% dos anuncios inativos por ruptura.</div>
+<div class="insight-item">🟠 ALTA: Tapetes curva C com ADS inativo e sem promocao. Curva B #5 com 4,4% conversao — ativar ADS e criar promocao para escalar.</div>
+<div class="insight-item">🟢 MEDIA: Curva A responde por 89,6% do GMV com apenas 3 produtos. Diversificar portfolio para reduzir concentracao de risco.</div>
+</div>
+</div>
+
+<!-- ===== SECAO 3: PROMOCOES ===== -->
+<div id="promocoes" class="section">
+<div class="section-title" style="margin-bottom:28px"><span class="section-num">🏷</span> 3. Promocoes &amp; Cupons <span class="data-origin origin-lido" style="font-size:11px">👤 LIDO</span></div>
+<div style="font-size:11px;color:var(--text-3);margin-bottom:16px">Maio 2026 • 11 promocoes (3 ativas / 8 encerradas)</div>
+<div class="kpi-grid" style="grid-template-columns:repeat(auto-fit,minmax(155px,1fr))">
+<div class="kpi-card"><div class="kpi-label">Vendas c/ Promocao</div><div class="kpi-value val-green">R$ 35.381</div><div class="kpi-sub">65,5% do GMV total</div></div>
+<div class="kpi-card"><div class="kpi-label">Unidades c/ Promo</div><div class="kpi-value val-green">306 un</div></div>
+<div class="kpi-card"><div class="kpi-label">Total Promocoes</div><div class="kpi-value">11</div><div class="kpi-sub">3 Ativas / 8 Encerradas</div></div>
+<div class="kpi-card"><div class="kpi-label">% GMV em Promo</div><div class="kpi-value">65,5%</div><div class="kpi-sub">R$35.381 / R$54.036</div></div>
+</div>
+<div class="top3-grid">
+<div class="top3-card gold"><div class="top3-card-rank">🏆</div><span class="rank-badge rank-1">🏆 #1</span><div class="top3-card-name">05.05 e Dia das Maes</div><div class="top3-card-val">R$ 23.388,80</div><div class="top3-card-sub">222 un • Conv. 4,8% • 21abr-20mai</div></div>
+<div class="top3-card silver"><div class="top3-card-rank">🥈</div><span class="rank-badge rank-2">🥈 #2</span><div class="top3-card-name">Venda TUDO pra Casa</div><div class="top3-card-val">R$ 4.800,40</div><div class="top3-card-sub">28 un • Conv. 0,3% • 8.242 visitas</div></div>
+<div class="top3-card bronze"><div class="top3-card-rank">🥉</div><span class="rank-badge rank-3">🥉 #3</span><div class="top3-card-name">Super Oferta Casa e Decor</div><div class="top3-card-val">R$ 3.547,90</div><div class="top3-card-sub">28 un • Conv. 1,5%</div></div>
+</div>
+<div class="table-wrap"><table><thead><tr><th>#</th><th>Promocao</th><th>Status</th><th>Periodo</th><th>Visitas</th><th>Vendas</th><th>Conv.</th><th>Unidades</th><th>Vendas Brutas</th></tr></thead><tbody>
+<tr class="rank-gold"><td><span class="rank-badge rank-1">🏆</span></td><td>05.05 e Dia das Maes</td><td style="color:var(--text-3);font-size:11px">ENCERRADA</td><td style="font-size:11px">21abr-20mai</td><td>4.719</td><td class="val-green">222</td><td>4,8%</td><td>225</td><td class="val-green">R$23.388,80</td></tr>
+<tr class="rank-silver"><td><span class="rank-badge rank-2">🥈</span></td><td>Venda TUDO pra Casa</td><td style="color:var(--text-3);font-size:11px">ENCERRADA</td><td style="font-size:11px">19abr-20mai</td><td>8.242</td><td class="val-green">28</td><td style="color:var(--red);font-weight:700">0,3%</td><td>28</td><td class="val-green">R$4.800,40</td></tr>
+<tr class="rank-bronze"><td><span class="rank-badge rank-3">🥉</span></td><td>Super Oferta Casa e Decor</td><td style="color:var(--text-3);font-size:11px">ENCERRADA</td><td style="font-size:11px">19abr-20mai</td><td>1.916</td><td class="val-green">28</td><td>1,5%</td><td>28</td><td class="val-green">R$3.547,90</td></tr>
+<tr><td>4</td><td>Aumente suas vendas</td><td style="color:var(--text-3);font-size:11px">ENCERRADA</td><td style="font-size:11px">18abr-23mai</td><td>2.651</td><td class="val-green">16</td><td>0,6%</td><td>16</td><td class="val-green">R$2.763,80</td></tr>
+<tr><td>5</td><td>Liquida Full Outlet</td><td style="color:var(--text-3);font-size:11px">ENCERRADA</td><td style="font-size:11px">17-24mai</td><td>91</td><td class="val-green">4</td><td>4,4%</td><td>4</td><td class="val-green">R$281,80</td></tr>
+<tr><td>7</td><td>Ofertas Inverno Casa</td><td style="color:var(--green);font-size:11px;font-weight:700">ATIVA</td><td style="font-size:11px">20mai-21jun</td><td>66</td><td class="val-green">2</td><td>3%</td><td>2</td><td class="val-green">R$224,00</td></tr>
+<tr><td>8</td><td>Promocao Casa Renovada</td><td style="color:var(--green);font-size:11px;font-weight:700">ATIVA</td><td style="font-size:11px">20mai-21jun</td><td>358</td><td class="val-green">1</td><td style="color:var(--red);font-weight:700">0,3%</td><td>1</td><td class="val-green">R$103,00</td></tr>
+<tr><td>9</td><td>Aumente suas vendas (2)</td><td style="color:var(--green);font-size:11px;font-weight:700">ATIVA</td><td style="font-size:11px">23mai-20jun</td><td>2</td><td>0</td><td style="color:var(--red);font-weight:700">0%</td><td>0</td><td style="color:var(--red)">🔴 0%</td></tr>
+<tr><td>10</td><td>06.06</td><td style="color:var(--text-3);font-size:11px">ENCERRADA</td><td style="font-size:11px">24mai-7jun</td><td>11</td><td>0</td><td style="color:var(--red);font-weight:700">0%</td><td>0</td><td style="color:var(--red)">🔴 0%</td></tr>
+</tbody></table></div>
+<div style="margin-top:14px"><div class="card-title" style="font-size:12px;color:var(--orange)">📌 Anuncios x Status de Promocao Ativa (Central de Promocoes)</div>
+<div style="display:flex;gap:14px;flex-wrap:wrap;margin-bottom:8px">
+<div style="background:rgba(37,211,102,0.06);border:1px solid rgba(37,211,102,0.2);border-radius:8px;padding:10px 14px"><div style="font-size:10px;color:var(--green);font-weight:700">COM PROMOCAO ATIVA</div><div style="margin-top:6px;font-size:12px;color:var(--text-2)">Curva A: 2 anuncios • Curva B: 1 anuncio • Curva C: 0</div></div>
+<div style="background:rgba(255,75,75,0.06);border:1px solid rgba(255,75,75,0.2);border-radius:8px;padding:10px 14px"><div style="font-size:10px;color:var(--red);font-weight:700">SEM PROMOCAO ATIVA</div><div style="margin-top:6px;font-size:12px;color:var(--text-2)">Curva A: 1 anuncio (MLB6290757920) • Curva B: 1 • Curva C: 2</div></div>
+</div></div>
+<div style="margin-top:14px;padding:10px 14px;background:rgba(255,255,255,0.03);border-radius:8px;font-size:12px;color:var(--text-2)">▢ Cupons: Nenhum cupom ativo em Maio 2026. Oportunidade: criar cupom de recuperacao para os 215 carrinhos abandonados (R$26k potencial) em Central de Promocoes → Cupons.</div>
+<div class="insight-block"><div class="insight-header">💡 INSIGHTS - PROMOCOES</div>
+<div class="insight-item">🟠 ALTA: "05.05 Dia das Maes" gerou 43,3% das vendas c/promo (R$23k). Planejar Dia dos Pais agosto com antecedencia de 30 dias.</div>
+<div class="insight-item">🔴 URGENTE: "Venda TUDO pra Casa" 8.242 visitas com 0,3% conversao. Revisar produtos participantes, desconto e foto em Central de Promocoes.</div>
+<div class="insight-item">🟠 ALTA: 3 promocoes ativas com 0% conversao (0 vendas). Pausar ou reformular imediatamente para nao prejudicar reputacao dos anuncios.</div>
+</div>
+</div>
+
+<!-- ===== SECAO 4: FULL ===== -->
+<div id="full" class="section">
+<div class="section-title" style="margin-bottom:28px"><span class="section-num">🏠</span> 4. Estoque Full <span class="data-origin origin-lido" style="font-size:11px">👤 LIDO</span></div>
+<div style="font-size:11px;color:var(--text-3);margin-bottom:8px">Ref: 10/jun/2026 • Proxima avaliacao: 15/jun/2026</div>
+<div style="padding:10px 14px;background:rgba(255,75,75,0.1);border:2px solid rgba(255,75,75,0.3);border-radius:8px;margin-bottom:14px;font-size:13px;color:var(--red);font-weight:600">🚨 ALERTA CRITICO — Avaliacao: 15/jun/2026 (5 dias!) • Pontuacao: 56/100 • Precisa 70 pts para espaco estendido em julho • Faltam 14 pontos!</div>
+<div class="card"><div class="card-title">🌡 Pontuacao Full 👤</div>
+<div class="full-thermo-wrap">
+<div style="text-align:center;padding:0 16px"><div style="font-family:Sora;font-size:48px;font-weight:900;color:var(--red);line-height:1">56</div><div style="font-size:12px;color:var(--text-3)">de 100 pontos</div><div style="display:inline-block;margin-top:6px;padding:4px 10px;background:rgba(255,75,75,0.15);border-radius:12px;font-size:11px;font-weight:700;color:var(--red)">Regular 🔴</div></div>
+<div class="full-thermo-bar">
+<div style="font-size:11px;color:var(--text-3);margin-bottom:6px;font-weight:600">Termometro de Pontuacao</div>
+<div style="position:relative;height:24px;border-radius:12px;overflow:hidden;background:linear-gradient(to right, var(--red) 0%, var(--red) 40%, var(--orange) 40%, var(--orange) 55%, var(--amber) 55%, var(--amber) 70%, var(--green) 70%, var(--green) 100%)">
+<div style="position:absolute;left:56%;top:0;bottom:0;width:3px;background:var(--white);box-shadow:0 0 6px rgba(255,255,255,0.8)"></div>
+<div style="position:absolute;left:56%;top:-2px;transform:translateX(-50%)"><div style="width:0;height:0;border-left:6px solid transparent;border-right:6px solid transparent;border-bottom:8px solid white;margin:0 auto"></div></div>
+</div>
+<div style="display:flex;justify-content:space-between;font-size:10px;color:var(--text-3);margin-top:4px;padding:0 2px"><span>0</span><span style="color:var(--red)">40</span><span style="color:var(--orange)">55</span><span style="color:var(--amber)">70</span><span style="color:var(--green)">100</span></div>
+<div style="display:flex;gap:4px;margin-top:8px">
+<div style="flex:1;text-align:center;font-size:9px;font-weight:700;padding:4px;border-radius:4px;background:rgba(255,75,75,0.2);color:var(--red)">Critico<br>0-40</div>
+<div style="flex:1;text-align:center;font-size:9px;font-weight:700;padding:4px;border-radius:4px;background:rgba(241,141,54,0.2);color:var(--orange)">Regular<br>41-55</div>
+<div style="flex:1;text-align:center;font-size:9px;font-weight:700;padding:4px;border-radius:4px;background:rgba(255,200,98,0.2);color:var(--amber)">Bom<br>56-70</div>
+<div style="flex:1;text-align:center;font-size:9px;font-weight:700;padding:4px;border-radius:4px;background:rgba(37,211,102,0.2);color:var(--green)">Excelente<br>71-100</div>
+</div>
+<div style="margin-top:10px;padding:8px 12px;background:rgba(255,75,75,0.06);border-radius:6px;font-size:11px;color:var(--text-2)"><strong style="color:var(--orange)">Meta:</strong> atingir 70 pts ate 15/jun para manter espaco atual • Atual: 56 pts • Faltam: <strong style="color:var(--red)">14 pts</strong></div>
+</div>
+</div>
+<div class="score-breakdown">
+<div class="score-item" style="border-color:var(--green)"><div class="score-item-label">Tempo de Estoque</div><div class="score-item-val" style="color:var(--green)">30<span style="font-size:12px;color:var(--text-3)">/30</span></div><div class="score-item-bar"><div class="score-item-fill" style="width:100%;background:var(--green)"></div></div><div style="font-size:10px;color:var(--green);margin-top:4px">✅ Perfeito</div></div>
+<div class="score-item" style="border-color:var(--amber)"><div class="score-item-label">Fora de Venda</div><div class="score-item-val" style="color:var(--amber)">8<span style="font-size:12px;color:var(--text-3)">/10</span></div><div class="score-item-bar"><div class="score-item-fill" style="width:80%;background:var(--amber)"></div></div><div style="font-size:10px;color:var(--amber);margin-top:4px">🟠 Bom</div></div>
+<div class="score-item" style="border-color:var(--red)"><div class="score-item-label">Vendas/Ocupacao</div><div class="score-item-val" style="color:var(--red)">7<span style="font-size:12px;color:var(--text-3)">/40</span></div><div class="score-item-bar"><div class="score-item-fill" style="width:17.5%;background:var(--red)"></div></div><div style="font-size:10px;color:var(--red);margin-top:4px">🔴 Critico — R$5/un atual vs R$12/un recomendado</div></div>
+<div class="score-item" style="border-color:var(--orange)"><div class="score-item-label">Rotatividade</div><div class="score-item-val" style="color:var(--orange)">11<span style="font-size:12px;color:var(--text-3)">/20</span></div><div class="score-item-bar"><div class="score-item-fill" style="width:55%;background:var(--orange)"></div></div><div style="font-size:10px;color:var(--orange);margin-top:4px">⚠ Regular — indice atual 0,55 vs 1,0 recomendado</div></div>
+</div>
+</div>
+<div class="card-title" style="color:var(--orange);font-size:13px;margin-top:4px">🏠 Espacos de Armazenamento Full 👤</div>
+<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:14px;margin-bottom:18px">
+<div style="background:var(--navy-600);border-radius:var(--radius);padding:18px;border:1px solid rgba(255,255,255,0.07)">
+<div style="font-size:11px;color:var(--text-3);font-weight:700;margin-bottom:7px">ESPACO P/M (PEQUENO/MEDIO)</div>
+<div style="display:flex;justify-content:space-between;margin-bottom:5px"><div><div style="font-family:Sora;font-size:19px;font-weight:800">1.550 un</div><div style="font-size:10px;color:var(--text-3)">capacidade total</div></div><div><div style="font-family:Sora;font-size:19px;font-weight:800;color:var(--orange)">158 un</div><div style="font-size:10px;color:var(--text-3)">em uso (10%)</div></div></div>
+<div style="margin:5px 0"><div style="display:flex;justify-content:space-between;font-size:10px;color:var(--text-3);margin-bottom:3px"><span>Em uso: 10%</span><span>Disponivel: 90%</span></div><div class="dual-bar-bg"><div class="dual-bar-used" style="width:10%"></div><div class="dual-bar-avail" style="width:90%"></div></div></div>
+<div class="space-avail"><div class="space-avail-label">🌟 Disponivel Agora</div><div class="space-avail-val">90% = 1.392 posicoes</div><div style="font-size:11px;color:var(--green);margin-top:3px">Share de Mercado ML! Usar para novos SKUs = +visibilidade + score.</div></div>
+</div>
+<div style="background:var(--navy-600);border-radius:var(--radius);padding:18px;border:1px solid rgba(255,255,255,0.07)">
+<div style="font-size:11px;color:var(--text-3);font-weight:700;margin-bottom:7px">ESPACO G/EG (GRANDE/EXTRA GRANDE)</div>
+<div style="display:flex;justify-content:space-between;margin-bottom:5px"><div><div style="font-family:Sora;font-size:19px;font-weight:800">1.120 un</div><div style="font-size:10px;color:var(--text-3)">capacidade total</div></div><div><div style="font-family:Sora;font-size:19px;font-weight:800;color:var(--orange)">236 un</div><div style="font-size:10px;color:var(--text-3)">em uso (21%)</div></div></div>
+<div style="margin:5px 0"><div style="display:flex;justify-content:space-between;font-size:10px;color:var(--text-3);margin-bottom:3px"><span>Em uso: 21%</span><span>Disponivel: 79%</span></div><div class="dual-bar-bg"><div class="dual-bar-used" style="width:21%"></div><div class="dual-bar-avail" style="width:79%"></div></div></div>
+<div class="space-avail"><div class="space-avail-label">🌟 Disponivel Agora</div><div class="space-avail-val">79% = 884 posicoes G/EG</div><div style="font-size:11px;color:var(--green);margin-top:3px">Share gratuito para novos produtos maiores.</div></div>
+</div>
+</div>
+<div class="card"><div class="card-title">📈 Projecao Proximos 3 Meses <span class="data-origin origin-est">📷 Estimado</span></div>
+<div style="font-size:11px;color:var(--text-3);margin-bottom:10px">📷 Projecao baseada em MVD dos produtos Full (MVD × dias do mes). Assume ritmo constante sem sazonalidade. Manter score &gt;70 para garantir espaco.</div>
+<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:12px">
+<div style="background:var(--navy-700);border-radius:8px;padding:14px;border:1px solid rgba(241,141,54,0.3)"><div style="font-size:11px;color:var(--orange);font-weight:700;margin-bottom:6px">Junho 2026 (Atribuido)</div><div style="font-size:14px;font-weight:700;color:var(--text-1)">1.550 P/M + 1.120 G/EG</div><div style="font-size:11px;color:var(--green);margin-top:4px">✅ Espaco confirmado</div></div>
+<div style="background:var(--navy-700);border-radius:8px;padding:14px;border:1px solid rgba(255,200,98,0.25)"><div style="font-size:11px;color:var(--amber);font-weight:700;margin-bottom:6px">📷 Julho 2026 (Estimado)</div><div style="font-size:14px;font-weight:700;color:var(--text-1)">1.550 P/M + 1.120 G/EG</div><div style="font-size:11px;color:var(--amber);margin-top:4px">⚠ Condicional: score &gt;70 em 15/jun</div></div>
+<div style="background:var(--navy-700);border-radius:8px;padding:14px;border:1px solid rgba(255,200,98,0.2)"><div style="font-size:11px;color:var(--amber);font-weight:700;margin-bottom:6px">📷 Agosto 2026 (Estimado)</div><div style="font-size:14px;font-weight:700;color:var(--text-1)">1.550 P/M + 1.120 G/EG</div><div style="font-size:11px;color:var(--amber);margin-top:4px">⚠ Condicional: score mantido &gt;70</div></div>
+</div>
+</div>
+<div class="insight-block"><div class="insight-header">💡 INSIGHTS - ESTOQUE FULL</div>
+<div class="insight-item">🔴 CRITICO: Score 56/100 — 14 pts abaixo do minimo. Avaliacao em 5 dias (15/jun). Sem melhoria = espaco reduzido em julho! Reabastecer curva A resolve Vendas/Ocupacao (7/40 atual → meta 20+/40).</div>
+<div class="insight-item">🔴 URGENTE: Vendas/Ocupacao 7/40 (R$5/un atual vs R$12/un recomendado). Reabastecer produtos A é a acao de maior impacto no score.</div>
+<div class="insight-item">🟠 ALTA: 90% do espaco P/M (1.392 posicoes) e 79% G/EG (884 posicoes) sao share de mercado gratuito. Usar para novos SKUs e diversificar portfolio.</div>
+</div>
+</div>
+
+<!-- ===== SECAO 5: MERCADO ===== -->
+<div id="mercado" class="section">
+<div class="section-title" style="margin-bottom:28px"><span class="section-num">🌎</span> 5. Analise de Mercado <span class="data-origin origin-lido" style="font-size:11px">👤 LIDO</span></div>
+<div style="font-size:11px;color:var(--text-3);margin-bottom:14px">Maio 2026 • Filtro: periodo equivalente a mai/26</div>
+<div class="kpi-grid">
+<div class="kpi-card"><div class="kpi-label">Posicao Casa/Moveis</div><div class="kpi-value">+500</div><div class="kpi-sub">Fora do Top 500</div></div>
+<div class="kpi-card"><div class="kpi-label">GMV Casa/Moveis</div><div class="kpi-value val-green">R$ 50.829</div><div class="kpi-change pos">↑ +137,6% vs abr/26</div></div>
+<div class="kpi-card"><div class="kpi-label">Vendas Casa/Moveis</div><div class="kpi-value val-green">393</div><div class="kpi-change pos">↑ +184,8% vs abr/26</div></div>
+<div class="kpi-card"><div class="kpi-label">Visitas Casa/Moveis</div><div class="kpi-value">12.823</div></div>
+<div class="kpi-card"><div class="kpi-label">Conv. Casa/Moveis</div><div class="kpi-value">3,1%</div></div>
+<div class="kpi-card"><div class="kpi-label">Posicao Bebes</div><div class="kpi-value">+500</div><div class="kpi-sub">R$2.952 • 38 vds</div></div>
+</div>
+<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px;margin-bottom:18px">
+<div class="card"><div style="font-size:10px;color:var(--text-3);font-weight:700;margin-bottom:5px">CRESCIMENTO VS ABR/26 👤</div>
+<table style="width:100%"><tbody>
+<tr><td style="font-size:12px;color:var(--text-3)">GMV Mai/26</td><td class="val-green">R$50.829</td><td style="color:var(--green);font-size:11px;text-align:right">↑ +137,6%</td></tr>
+<tr><td style="font-size:12px;color:var(--text-3)">GMV Abr/26</td><td style="font-size:11px;color:var(--text-3)" colspan="2">R$21.389</td></tr>
+<tr><td style="font-size:12px;color:var(--text-3)">Vendas Mai/26</td><td class="val-green">393</td><td style="color:var(--green);font-size:11px;text-align:right">↑ +184,8%</td></tr>
+</tbody></table></div>
+<div class="card"><div style="font-size:10px;color:var(--text-3);font-weight:700;margin-bottom:5px">DISTANCIA PARA TOP 500</div>
+<div style="font-family:Sora;font-size:26px;font-weight:900;color:var(--red)">+500º</div>
+<div style="font-size:11px;color:var(--text-3);margin:4px 0">GMV minimo Top 500:</div>
+<div style="font-family:Sora;font-size:13px;font-weight:800;color:var(--amber)">&gt; R$ 682.000/mes</div>
+<div style="font-size:11px;color:var(--red);font-weight:700;margin-top:4px">
+Gap: <span class="gap-alto">R$ 631k (92,6%)</span><br>
+<span style="font-size:10px;color:var(--text-3)">Formula: (682k-51k)÷682k×100 = 92,6%</span>
+</div></div>
+</div>
+<div class="card-title" style="color:var(--orange);margin-bottom:10px;font-size:13px">🏆 Top 10 Concorrentes - Casa/Moveis (Mai/26) 👤</div>
+<div style="font-size:11px;color:var(--text-3);margin-bottom:7px">ML substitui nomes por apelidos • Gap% = (GMV lider − GMV proprio) ÷ GMV lider × 100</div>
+<div class="table-wrap"><table><thead><tr><th>Posicao</th><th>Variacao</th><th>Vendedor</th><th>Nivel</th><th>GMV Mai/26</th><th>Cresc. GMV</th><th>Qtd Vendas</th><th>Visitas</th><th>Conv.</th><th>Gap%</th></tr></thead>
+<tbody>
+<tr><td style="font-weight:700;color:var(--orange)">491</td><td style="color:var(--green);font-size:11px">▼23</td><td style="font-size:11px">SALVIA.RINOCERONTE</td><td style="font-size:10px;color:var(--amber)">Platinum</td><td class="val-green">R$692k</td><td style="color:var(--green)">+4,3%</td><td>2.500</td><td>55.200</td><td>4,7%</td><td><span class="gap-alto">92,6%</span></td></tr>
+<tr><td style="font-weight:700;color:var(--orange)">492</td><td style="color:var(--green);font-size:11px">↑13</td><td style="font-size:11px">MALAQUITA.RORQUAL</td><td style="font-size:10px;color:var(--amber)">Platinum</td><td class="val-green">R$690k</td><td style="color:var(--green)">+9,1%</td><td>8.000</td><td>48.300</td><td>16,6%</td><td><span class="gap-alto">92,6%</span></td></tr>
+<tr><td style="font-weight:700;color:var(--orange)">498</td><td style="color:var(--red);font-size:11px">▼51</td><td style="font-size:11px">ROXO.TUBARAO</td><td style="font-size:10px;color:var(--amber)">Platinum</td><td class="val-green">R$685k</td><td style="color:var(--green)">+1,0%</td><td>32.300</td><td>119k</td><td>27,1%</td><td><span class="gap-alto">92,6%</span></td></tr>
+<tr><td style="font-weight:700;color:var(--orange)">500</td><td style="color:var(--red);font-size:11px">▼31</td><td style="font-size:11px">AZABACHE.MANDRIL</td><td style="font-size:10px;color:var(--amber)">Platinum</td><td class="val-green">R$682k</td><td style="color:var(--green)">+3,1%</td><td>1.600</td><td>146k</td><td>1,1%</td><td><span class="gap-alto">92,6%</span></td></tr>
+<tr class="competitor-row-you"><td style="font-weight:700;color:var(--green)">🌟 VOCE</td><td style="color:var(--green);font-size:11px">+500</td><td style="font-size:11px;color:var(--green);font-weight:700">EMERYSEMERYS</td><td style="font-size:10px;color:var(--green)">ML Lider Verde</td><td class="val-green">R$50.829</td><td style="color:var(--green)">+137,6%</td><td style="color:var(--green)">393</td><td style="color:var(--green)">12.823</td><td style="color:var(--green)">3,1%</td><td><span style="color:var(--green);font-weight:700">Referencia</span></td></tr>
+</tbody></table></div>
+<div style="margin-top:14px;padding:10px 14px;background:rgba(63,201,224,0.06);border:1px solid rgba(63,201,224,0.2);border-radius:8px;font-size:12px"><strong style="color:var(--teal)">📈 Analise de Gap de Conversao:</strong><span style="color:var(--text-2)"> Conversao propria 3,1% é competitiva vs concorrentes com 1,1% (pos.500) e 2,5% (pos.495). O gargalo principal nao e qualidade dos anuncios — e <strong style="color:var(--orange)">volume de trafego</strong>. Escalar ADS e promocoes para aumentar visitas.</span></div>
+<div class="insight-block"><div class="insight-header">💡 INSIGHTS - MERCADO</div>
+<div class="insight-item">🟠 ALTA: Gap de 92,6% (R$631k) para entrar no Top 500. Com GMV crescendo +137,6% e conversao competitiva, potencial de entrar no Top 500 em 6-12 meses se estoque mantido cheio.</div>
+<div class="insight-item">🟢 MEDIA: Concorrente pos.498 tem 27,1% conversao com 32.300 vendas — vende R$685k com volume altissimo. Estrategia de multiplos SKUs de baixo ticket para volume.</div>
+</div>
+</div>
+
+<!-- ===== SECAO 6: ADS ===== -->
+<div id="ads" class="section">
+<div class="section-title" style="margin-bottom:28px"><span class="section-num">🎯</span> 6. Product ADS <span class="data-origin origin-lido" style="font-size:11px">👤 LIDO</span></div>
+<div style="font-size:11px;color:var(--text-3);margin-bottom:14px">Maio 2026 • 7 campanhas • Orcamento: R$200/dia por campanha • Comparativo: vs Abr/26</div>
+<div class="kpi-grid">
+<div class="kpi-card"><div class="kpi-label">Vendas por ADS</div><div class="kpi-value val-green">157</div><div class="kpi-change pos">↑ +227% vs abr/26</div></div>
+<div class="kpi-card"><div class="kpi-label">Receita via ADS</div><div class="kpi-value val-green">R$ 19.561</div><div class="kpi-change pos">↑ +110% vs abr/26</div></div>
+<div class="kpi-card"><div class="kpi-label">ROAS</div><div class="kpi-value" style="color:var(--green)">10,26x</div><div class="kpi-change pos">↑ +148% vs abr/26</div></div>
+<div class="kpi-card"><div class="kpi-label">Investimento ADS</div><div class="kpi-value" style="color:var(--amber)">R$ 1.906,54</div><div class="kpi-change pos" style="color:var(--green)">↓ -15% vs abr/26 ✅</div></div>
+<div class="kpi-card"><div class="kpi-label">ACOS</div><div class="kpi-value acos-amber">9,75%</div><div class="kpi-change pos" style="color:var(--green)">↓ -60% vs abr/26 ✅</div></div>
+<div class="kpi-card"><div class="kpi-label">TACOS</div><div class="kpi-value acos-green">3,53%</div><div class="kpi-sub">Invest ÷ GMV total</div></div>
+</div>
+<div style="background:linear-gradient(135deg,rgba(63,201,224,0.1),rgba(63,201,224,0.04));border:2px solid rgba(63,201,224,0.3);border-radius:var(--radius);padding:18px;margin-bottom:18px;display:flex;gap:18px;align-items:center;flex-wrap:wrap">
+<div><div style="font-size:11px;color:var(--teal);font-weight:700;text-transform:uppercase;letter-spacing:1px">📈 TACOS = Total Advertising Cost of Sales (Metodo Metric Up)</div><div style="font-size:12px;color:var(--text-3);margin:3px 0">Investimento ADS ÷ Faturamento Total × 100</div><div style="font-size:12px;color:var(--text-2)">R$1.906,54 ÷ R$54.036 × 100</div></div>
+<div style="text-align:center"><div style="font-family:Sora;font-size:34px;font-weight:900;color:var(--green)">3,53%</div><div style="color:var(--green);font-size:12px;font-weight:700">✅ Excelente! Abaixo de 5%</div></div>
+</div>
+<div class="ads-top3">
+<div class="ads-top3-card gold"><div style="position:absolute;top:10px;right:10px;font-size:20px">🏆</div><span class="rank-badge rank-1">🏆 #1</span><div style="font-family:Sora;font-size:12px;font-weight:700;color:var(--white);margin:7px 0 3px">MLB6290527322 • Escorredor Rack Inox Preto</div><div style="font-family:Sora;font-size:20px;font-weight:800;color:var(--green)">R$12.347</div><div style="font-size:11px;color:var(--text-3);margin-top:2px">106 vds • ROAS 8,81x • Orç: R$200/dia</div>
+<div class="ads-kpi-row">
+<div class="ads-kpi-mini"><div class="ads-kpi-mini-label">ACOS</div><div class="ads-kpi-mini-val acos-amber">11,35%</div><span class="acos-badge acos-badge-amber">Atencao</span></div>
+<div class="ads-kpi-mini" style="background:rgba(63,201,224,0.1);border:1px solid rgba(63,201,224,0.2)"><div class="ads-kpi-mini-label" style="color:var(--teal)">TACOS</div><div class="ads-kpi-mini-val acos-green">2,59%</div><span class="acos-badge acos-badge-green">Excelente</span></div>
+<div class="ads-kpi-mini"><div class="ads-kpi-mini-label">Cliques</div><div class="ads-kpi-mini-val">2.936</div></div>
+<div class="ads-kpi-mini"><div class="ads-kpi-mini-label">Invest.</div><div class="ads-kpi-mini-val" style="color:var(--amber)">R$1.400,97</div></div>
+</div></div>
+<div class="ads-top3-card silver"><div style="position:absolute;top:10px;right:10px;font-size:20px">🥈</div><span class="rank-badge rank-2">🥈 #2</span><div style="font-family:Sora;font-size:12px;font-weight:700;color:var(--white);margin:7px 0 3px">MLB6290757920 • Escorredor Parede 2 Andares</div><div style="font-family:Sora;font-size:20px;font-weight:800;color:var(--green)">R$3.986</div><div style="font-size:11px;color:var(--text-3);margin-top:2px">24 vds • ROAS 18,73x • Orç: R$200/dia</div>
+<div class="ads-kpi-row">
+<div class="ads-kpi-mini"><div class="ads-kpi-mini-label">ACOS</div><div class="ads-kpi-mini-val acos-green">5,34%</div><span class="acos-badge acos-badge-green">Excelente</span></div>
+<div class="ads-kpi-mini" style="background:rgba(63,201,224,0.1);border:1px solid rgba(63,201,224,0.2)"><div class="ads-kpi-mini-label" style="color:var(--teal)">TACOS</div><div class="ads-kpi-mini-val acos-green">0,39%</div><span class="acos-badge acos-badge-green">Excelente</span></div>
+<div class="ads-kpi-mini"><div class="ads-kpi-mini-label">Cliques</div><div class="ads-kpi-mini-val">643</div></div>
+<div class="ads-kpi-mini"><div class="ads-kpi-mini-label">Invest.</div><div class="ads-kpi-mini-val" style="color:var(--amber)">R$212,83</div></div>
+</div></div>
+<div class="ads-top3-card bronze"><div style="position:absolute;top:10px;right:10px;font-size:20px">🥉</div><span class="rank-badge rank-3">🥉 #3</span><div style="font-family:Sora;font-size:12px;font-weight:700;color:var(--white);margin:7px 0 3px">MLB4417449853 • Escorredor Suspenso 65cm</div><div style="font-family:Sora;font-size:20px;font-weight:800;color:var(--green)">R$1.491</div><div style="font-size:11px;color:var(--text-3);margin-top:2px">10 vds • ROAS 7,32x • Orç: R$200/dia</div>
+<div class="ads-kpi-row">
+<div class="ads-kpi-mini"><div class="ads-kpi-mini-label">ACOS</div><div class="ads-kpi-mini-val acos-amber">13,65%</div><span class="acos-badge acos-badge-amber">Atencao</span></div>
+<div class="ads-kpi-mini" style="background:rgba(63,201,224,0.1);border:1px solid rgba(63,201,224,0.2)"><div class="ads-kpi-mini-label" style="color:var(--teal)">TACOS</div><div class="ads-kpi-mini-val acos-green">0,38%</div><span class="acos-badge acos-badge-green">Excelente</span></div>
+<div class="ads-kpi-mini"><div class="ads-kpi-mini-label">Cliques</div><div class="ads-kpi-mini-val">568</div></div>
+<div class="ads-kpi-mini"><div class="ads-kpi-mini-label">Invest.</div><div class="ads-kpi-mini-val" style="color:var(--amber)">R$203,58</div></div>
+</div></div>
+</div>
+<div class="table-wrap"><table><thead><tr><th>#</th><th>Campanha</th><th>Impressoes</th><th>Cliques</th><th>Vendas<br><span style="font-size:9px;color:var(--text-3)">vs Abr/26</span></th><th>Receita<br><span style="font-size:9px;color:var(--text-3)">vs Abr/26</span></th><th>Investimento</th><th>Orcamento/dia</th><th>Medio Util./dia</th><th>ROAS</th><th>ACOS</th><th>TACOS</th></tr></thead>
+<tbody>
+<tr class="rank-gold"><td>🏆</td><td style="font-size:10px">MLB6290527322 CL T2</td><td>592.229</td><td>2.936</td><td class="val-green">106<br><span class="ads-diff-pos">+10500% vs abr</span></td><td class="val-green">R$12.347<br><span class="ads-diff-pos">+11778% vs abr</span></td><td style="color:var(--amber)">R$1.400,97</td><td style="color:var(--teal);font-size:11px">R$200/dia</td><td style="font-size:11px;color:var(--text-2)">R$45,19/dia</td><td class="roas-bom roas-regular">8,81x<span class="roas-badge-regular" style="margin-left: 4px;">Regular</span></td><td><span class="acos-amber">11,35%</span><span class="acos-badge acos-badge-amber">Atencao</span></td><td><span class="acos-green">2,59%</span><span class="acos-badge acos-badge-green">Excelente</span></td></tr>
+<tr class="rank-silver"><td>🥈</td><td style="font-size:10px">MLB6290757920 CL T2%</td><td>143.129</td><td>643</td><td class="val-green">24<br><span class="ads-diff-pos">+2300% vs abr</span></td><td class="val-green">R$3.986<br><span class="ads-diff-pos">+2246% vs abr</span></td><td style="color:var(--amber)">R$212,83</td><td style="color:var(--teal);font-size:11px">R$200/dia</td><td style="font-size:11px;color:var(--text-2)">R$6,87/dia</td><td class="roas-bom">18,73x<span class="roas-badge-bom" style="margin-left: 4px;">Bom</span></td><td><span class="acos-green">5,34%</span><span class="acos-badge acos-badge-green">Excelente</span></td><td><span class="acos-green">0,39%</span><span class="acos-badge acos-badge-green">Excelente</span></td></tr>
+<tr class="rank-bronze"><td>🥉</td><td style="font-size:10px">MLB4417449853 FL T2%</td><td>298.646</td><td>568</td><td class="val-green">10<br><span class="ads-diff-pos">+25% vs abr</span></td><td class="val-green">R$1.491<br><span class="ads-diff-pos">+52% vs abr</span></td><td style="color:var(--amber)">R$203,58</td><td style="color:var(--teal);font-size:11px">R$200/dia</td><td style="font-size:11px;color:var(--text-2)">R$6,57/dia</td><td class="roas-bom roas-regular">7,32x<span class="roas-badge-regular" style="margin-left: 4px;">Regular</span></td><td><span class="acos-amber">13,65%</span><span class="acos-badge acos-badge-amber">Atencao</span></td><td><span class="acos-green">0,38%</span><span class="acos-badge acos-badge-green">Excelente</span></td></tr>
+<tr><td>4</td><td style="font-size:10px">MLB6163300680 FL T2%</td><td>172.907</td><td>220</td><td class="val-green">8<br><span class="ads-diff-pos">+700% vs abr</span></td><td class="val-green">R$1.049<br><span class="ads-diff-pos">+725% vs abr</span></td><td style="color:var(--amber)">R$50,10</td><td style="color:var(--teal);font-size:11px">R$200/dia</td><td style="font-size:11px;color:var(--text-2)">R$1,62/dia</td><td class="roas-excelente">20,93x<span class="roas-badge-excelente" style="margin-left: 4px;">Excelente</span></td><td><span class="acos-green">4,78%</span><span class="acos-badge acos-badge-green">Excelente</span></td><td><span class="acos-green">0,09%</span><span class="acos-badge acos-badge-green">Excelente</span></td></tr>
+<tr><td>5</td><td style="font-size:10px">MLB5773203918 CL T2%</td><td>70.987</td><td>174</td><td class="val-green">9<br><span class="ads-diff-neg">-40% vs abr</span></td><td class="val-green">R$688<br><span class="ads-diff-neg">-55% vs abr</span></td><td style="color:var(--amber)">R$37,14</td><td style="color:var(--teal);font-size:11px">R$200/dia</td><td style="font-size:11px;color:var(--text-2)">R$1,20/dia</td><td class="roas-bom">18,53x<span class="roas-badge-bom" style="margin-left: 4px;">Bom</span></td><td><span class="acos-green">5,4%</span><span class="acos-badge acos-badge-green">Excelente</span></td><td><span class="acos-green">0,07%</span><span class="acos-badge acos-badge-green">Excelente</span></td></tr>
+<tr><td>6</td><td style="font-size:10px">MLB4417626807 CL T2%</td><td>15.174</td><td>7</td><td style="color:var(--red)">0<br><span class="ads-diff-neu">0 vs abr</span></td><td style="color:var(--red)">R$0</td><td style="color:var(--amber)">R$1,92</td><td style="color:var(--teal);font-size:11px">R$200/dia</td><td style="font-size:11px;color:var(--text-2)">R$0,06/dia</td><td style="color:var(--text-3)">N/A</td><td style="color:var(--text-3)">—</td><td style="color:var(--text-3)">—</td></tr>
+<tr><td>7</td><td style="font-size:10px">MLB4508600613 CL T2%</td><td>0</td><td>0</td><td style="color:var(--red)">0<br><span class="ads-diff-neg">-100% vs abr</span></td><td style="color:var(--red)">R$0</td><td style="color:var(--amber)">R$0,00</td><td style="color:var(--teal);font-size:11px">R$200/dia</td><td style="font-size:11px;color:var(--text-2)">—</td><td style="color:var(--text-3)">N/A</td><td style="color:var(--text-3)">—</td><td style="color:var(--text-3)">—</td></tr>
+</tbody></table></div>
+<div style="font-size:11px;color:var(--text-3);margin-top:7px;padding:7px 12px;background:rgba(255,255,255,0.03);border-radius:6px">
+Orcamento/dia = lido da configuracao de cada campanha • Medio Util./dia = Investimento ÷ 31 dias • TACOS = Investimento ÷ GMV total × 100 • Comparativo vs Abril 2026
+<br>Legenda ROAS: <span class="roas-excelente">&gt;20x Excelente</span> • <span class="roas-bom">10-20x Bom</span> • <span class="roas-regular">5-10x Regular</span> • <span class="roas-atencao">2-5x Atencao</span> • <span class="roas-alerta">&lt;2x Alerta</span>
+</div>
+<div class="insight-block"><div class="insight-header">💡 INSIGHTS - PRODUCT ADS</div>
+<div class="insight-item">🔴 URGENTE: Campanha #1 (MLB6290527322) gerou 106 vendas mas produto SEM ESTOQUE. Pausar ADS ate reabastecer para nao queimar orcamento sem conversao real.</div>
+<div class="insight-item">🟠 ALTA: TACOS 3,53% excelente. ROAS 10,26x — +148% vs abr. Aumentar orcamento das campanhas #2 e #4 (ROAS 18-21x, ACOS excelente) para escalar resultados.</div>
+<div class="insight-item">🟠 ALTA: 2 campanhas com 0 vendas (MLB4417626807, MLB4508600613). Pausar ou revisar configuracao de lance e segmentacao imediatamente.</div>
+<div class="insight-item">🟢 MEDIA: Investimento caiu 15% vs abr mas ROAS subiu +148%. Eficiencia excelente — sinal de que o algoritmo esta otimizando bem.</div>
+</div>
+</div>
+
+<!-- ===== SECAO 7: PLANO DE ACAO ===== -->
+<div id="plano" class="section">
+<div class="section-title" style="margin-bottom:28px"><span class="section-num">📋</span> 7. Plano de Acao Consolidado</div>
+<div style="font-size:11px;color:var(--text-3);margin-bottom:14px">Junho 2026 • 12 acoes priorizadas • Consolidado de todas as secoes</div>
+<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px">
+<span style="background:rgba(255,75,75,0.15);color:var(--red);border:1px solid rgba(255,75,75,0.3);border-radius:6px;padding:4px 10px;font-size:11px;font-weight:700">🔴 4 Urgentes</span>
+<span style="background:rgba(255,200,98,0.15);color:var(--amber);border:1px solid rgba(255,200,98,0.3);border-radius:6px;padding:4px 10px;font-size:11px;font-weight:700">🟠 4 Alta prioridade</span>
+<span style="background:rgba(37,211,102,0.12);color:var(--green);border:1px solid rgba(37,211,102,0.25);border-radius:6px;padding:4px 10px;font-size:11px;font-weight:700">🟢 3 Media prioridade</span>
+<span style="background:rgba(255,255,255,0.06);color:var(--text-3);border:1px solid rgba(255,255,255,0.1);border-radius:6px;padding:4px 10px;font-size:11px;font-weight:700">⚪ 1 Baixa</span>
+</div>
+<div class="table-wrap"><table><thead><tr><th>Prioridade</th><th>Secao</th><th>Acao</th><th>O que fazer</th><th>Prazo</th><th>Impacto estimado</th><th>Caminho no Painel</th></tr></thead>
+<tbody>
+<tr><td style="color:var(--red);font-weight:700;white-space:nowrap">🔴 URGENTE</td><td style="font-size:10px;color:var(--orange)">Produtos + Full</td><td style="font-weight:700">Reabastecer curva A no Full</td><td style="font-size:11px">1. Enviar MLB6290527322 (MVD 8/dia): minimo 250 un<br>2. Enviar MLB6290757920 (MVD 3/dia): minimo 90 un<br>3. Verificar espaco disponivel (1.392 P/M livres)</td><td style="white-space:nowrap">Ate 15/jun</td><td class="val-green">+R$40k+/mes<br>Score Full +14 pts</td><td style="font-size:11px;color:var(--teal)">Full → Enviar → P/M</td></tr>
+<tr><td style="color:var(--red);font-weight:700;white-space:nowrap">🔴 URGENTE</td><td style="font-size:10px;color:var(--orange)">ADS</td><td style="font-weight:700">Pausar ADS de produtos sem estoque</td><td style="font-size:11px">1. Pausar campanha MLB6290527322 (gasta R$45/dia sem stock)<br>2. Reativar apos confirmacao de estoque no Full<br>3. Pausar MLB4417626807 e MLB4508600613 (0 vendas)</td><td style="white-space:nowrap">Hoje</td><td style="color:var(--amber)">Economia R$45/dia<br>Evitar desperdicio</td><td style="font-size:11px;color:var(--teal)">Product ADS → Campanhas → Pausar</td></tr>
+<tr><td style="color:var(--red);font-weight:700;white-space:nowrap">🔴 URGENTE</td><td style="font-size:10px;color:var(--orange)">Vendas</td><td style="font-weight:700">Cupom recuperacao de carrinhos</td><td style="font-size:11px">1. Criar cupom 10-15% para 215 carrinhos abandonados<br>2. Definir validade: 48h (urgencia)<br>3. Alvo: R$26.830 em carrinhos = potencial R$4-5k/mes</td><td style="white-space:nowrap">Esta semana</td><td class="val-green">R$4-5k/mes<br>+recompra</td><td style="font-size:11px;color:var(--teal)">Central de Promocoes → Cupons → Criar</td></tr>
+<tr><td style="color:var(--red);font-weight:700;white-space:nowrap">🔴 URGENTE</td><td style="font-size:10px;color:var(--orange)">Full</td><td style="font-weight:700">Score Full: 56 → 70 pts</td><td style="font-size:11px">1. Reabastecimento resolve Vendas/Ocupacao (7→20+ pts)<br>2. Verificar anuncios fora de venda (8/10 atual)<br>3. Meta: 14 pontos em 5 dias ate avaliacao 15/jun</td><td style="white-space:nowrap">Ate 15/jun</td><td style="color:var(--amber)">Garante espaco julho<br>+14 pts minimos</td><td style="font-size:11px;color:var(--teal)">Metricas → Estoque Full → Score</td></tr>
+<tr><td style="color:var(--amber);font-weight:700;white-space:nowrap">🟠 ALTA</td><td style="font-size:10px;color:var(--orange)">ADS</td><td style="font-weight:700">Escalar campanhas eficientes</td><td style="font-size:11px">1. Aumentar orcamento MLB6163300680 (ROAS 20,93x, ACOS 4,78%)<br>2. Aumentar MLB6290757920 (ROAS 18,73x, ACOS 5,34%)<br>3. Testar +R$100/dia em cada, monitorar por 7 dias</td><td style="white-space:nowrap">7 dias</td><td class="val-green">+20-30% receita ADS<br>ROAS 18-21x</td><td style="font-size:11px;color:var(--teal)">ADS → Campanha → Orcamento</td></tr>
+<tr><td style="color:var(--amber);font-weight:700;white-space:nowrap">🟠 ALTA</td><td style="font-size:10px;color:var(--orange)">Promocoes</td><td style="font-weight:700">Planejar Dia dos Pais agosto</td><td style="font-size:11px">1. Replicar estrategia "05.05 Dia das Maes" (R$23k)<br>2. Iniciar promocao 30 dias antes: inicio julio<br>3. Incluir todos os curva A com estoque cheio</td><td style="white-space:nowrap">Antes de julho</td><td class="val-green">R$10k+ potencial<br>43% GMV em promo</td><td style="font-size:11px;color:var(--teal)">Metricas → Promocoes → Criar nova</td></tr>
+<tr><td style="color:var(--amber);font-weight:700;white-space:nowrap">🟠 ALTA</td><td style="font-size:10px;color:var(--orange)">Vendas</td><td style="font-weight:700">Investigar e reduzir cancelamentos</td><td style="font-size:11px">1. Analisar 9 cancelamentos de maio (causas raiz)<br>2. Verificar se relacionado a falta de estoque<br>3. Implementar aviso de estoque baixo nos anuncios</td><td style="white-space:nowrap">15 dias</td><td style="color:var(--amber)">Reputacao ML<br>Evitar penalizacoes</td><td style="font-size:11px;color:var(--teal)">Vendas → Reclamacoes → Cancelamentos</td></tr>
+<tr><td style="color:var(--amber);font-weight:700;white-space:nowrap">🟠 ALTA</td><td style="font-size:10px;color:var(--orange)">Promocoes</td><td style="font-weight:700">Revisar promo "Venda TUDO" (0,3% conv)</td><td style="font-size:11px">1. Analisar quais produtos na promo tem 0% conversao<br>2. Aumentar desconto ou trocar produtos participantes<br>3. 8.242 visitas sendo desperdicadas</td><td style="white-space:nowrap">Esta semana</td><td class="val-green">Recuperar 8.242 visitas<br>Potencial R$5k+</td><td style="font-size:11px;color:var(--teal)">Central de Promocoes → Editar promo</td></tr>
+<tr><td style="color:var(--green);font-weight:700;white-space:nowrap">🟢 MEDIA</td><td style="font-size:10px;color:var(--orange)">Vendas</td><td style="font-weight:700">Estrategia de recompra (1% atual)</td><td style="font-size:11px">1. Criar cupom pos-compra automatico (5-10%)<br>2. Enviar via mensagem ML apos confirmacao entrega<br>3. Meta: elevar recompra de 1% para 5-10%</td><td style="white-space:nowrap">Proximo mes</td><td style="color:var(--teal)">Recompra +5%<br>LTV do cliente</td><td style="font-size:11px;color:var(--teal)">Central de Promocoes → Cupons → Recompra</td></tr>
+<tr><td style="color:var(--green);font-weight:700;white-space:nowrap">🟢 MEDIA</td><td style="font-size:10px;color:var(--orange)">Full</td><td style="font-weight:700">Novos SKUs no espaco disponivel</td><td style="font-size:11px">1. Usar 1.392 P/M + 884 G/EG livres para novos produtos<br>2. Priorizar categorias Casa/Moveis com alta demanda<br>3. Enviar 3-5 novos SKUs complementares aos escorredores</td><td style="white-space:nowrap">Proximo trim.</td><td style="color:var(--teal)">Diversificacao portfolio<br>Share ML gratuito</td><td style="font-size:11px;color:var(--teal)">Full → Enviar → Calcular espaco</td></tr>
+<tr><td style="color:var(--green);font-weight:700;white-space:nowrap">🟢 MEDIA</td><td style="font-size:10px;color:var(--orange)">Produtos</td><td style="font-weight:700">Upgrade tapetes para anuncio Premium</td><td style="font-size:11px">1. Converter MLB5773203918-v1 de Classico para Premium<br>2. Avaliar custo vs beneficio de visibilidade adicional<br>3. Monitorar conversao pos-upgrade por 30 dias</td><td style="white-space:nowrap">Proximo mes</td><td style="color:var(--teal)">+visibilidade curva B<br>MVD 1 un/dia</td><td style="font-size:11px;color:var(--teal)">Anuncios → Editar → Tipo de anuncio</td></tr>
+<tr><td style="color:var(--text-3);font-weight:700;white-space:nowrap">⚪ BAIXA</td><td style="font-size:10px;color:var(--text-3)">Full</td><td style="font-weight:700">Melhorar rotatividade Full</td><td style="font-size:11px">1. Meta: elevar rotatividade de 0,55 para 1,0 (recomendado)<br>2. Estrategia: promocoes de liquidacao para tapetes curva C<br>3. Impacto no score: +9 pts em Rotatividade</td><td style="white-space:nowrap">Proximo trim.</td><td style="color:var(--teal)">Score Full +9 pts<br>Libera espaco</td><td style="font-size:11px;color:var(--teal)">Metricas → Estoque Full → Rotatividade</td></tr>
+</tbody></table></div>
+</div>
+
+<!-- FOOTER -->
+<div style="background:var(--navy-700);border-top:1px solid rgba(255,255,255,0.06);padding:28px 36px;text-align:center;font-size:11px;color:var(--text-3);margin-top:20px">
+<div style="font-family:Sora;font-size:14px;font-weight:700;color:var(--orange);margin-bottom:8px">METRIC UP ◆</div>
+EMERYSEMERYS20230927124239 • MercadoLider Verde<br>
+Periodo analisado: Maio 2026 • Comparativo: Maio 2025<br>
+Gerado: 10/06/2026 • Metodo: 5Qs Metric Up • Curva: ABC (planilha CMV nao fornecida)<br>
+<div style="margin-top:8px;padding:6px 12px;background:rgba(255,255,255,0.03);border-radius:6px;display:inline-block">
+<span style="color:var(--amber);font-weight:700">Dados N/D neste relatorio:</span> Planilha CMV/margem (para Curva Real e TACOS-teto) •
+Para fornecer: anexar planilha com CMV por SKU e aliquota de imposto na proxima sessao.
+</div>
+</div>
+
+<!-- PATCH JS: _contaNome, fmtBRL, IntersectionObserver, ROAS dinâmico -->
+<script>
+// PATCH: window._contaNome — obrigatorio para nome correto do arquivo de download
+window._contaNome = 'EMERYSEMERYS';
+
+// PATCH: formatacao monetaria padrao
+function fmtBRL(v) {
+  return 'R$ ' + Number(v).toLocaleString('pt-BR', {minimumFractionDigits:2, maximumFractionDigits:2});
+}
+
+// PATCH: download com nome correto
+function dlReport() {
+  var h = document.documentElement.outerHTML;
+  var b = new Blob([h], {type:'text/html'});
+  var a = document.createElement('a');
+  a.href = URL.createObjectURL(b);
+  a.download = 'Relatorio_Executivo_MetricUp_' + window._contaNome + '_Maio2026.html';
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+}
+
+// PATCH: IntersectionObserver para nav highlight automatico
+document.addEventListener('DOMContentLoaded', function() {
+  var targets = ['config','vendas','produtos','promocoes','full','mercado','ads','plano'];
+  var links = {};
+  targets.forEach(function(id) {
+    var el = document.querySelector('.nav a[href="#' + id + '"]');
+    if (el) links[id] = el;
+  });
+
+  var obs = new IntersectionObserver(function(entries) {
+    entries.forEach(function(entry) {
+      if (entry.isIntersecting) {
+        Object.values(links).forEach(function(l){ l.classList.remove('active'); });
+        if (links[entry.target.id]) links[entry.target.id].classList.add('active');
+      }
+    });
+  }, {threshold: 0.25, rootMargin: '-48px 0px -40% 0px'});
+
+  targets.forEach(function(id) {
+    var el = document.getElementById(id);
+    if (el) obs.observe(el);
+  });
+});
+
+// PATCH: aplicar 5 faixas de cor ROAS nas celulas da tabela dinamicamente
+document.addEventListener('DOMContentLoaded', function() {
+  function getRoasInfo(v) {
+    if (v > 20)  return {cls:'roas-excelente', badge:'roas-badge-excelente', lbl:'Excelente'};
+    if (v > 10)  return {cls:'roas-bom',       badge:'roas-badge-bom',       lbl:'Bom'};
+    if (v >= 5)  return {cls:'roas-regular',   badge:'roas-badge-regular',   lbl:'Regular'};
+    if (v >= 2)  return {cls:'roas-atencao',   badge:'roas-badge-atencao',   lbl:'Atencao'};
+    return              {cls:'roas-alerta',    badge:'roas-badge-alerta',    lbl:'Alerta'};
+  }
+  document.querySelectorAll('td').forEach(function(td) {
+    var m = td.textContent.trim().match(/^([\d.,]+)x$/);
+    if (!m) return;
+    var v = parseFloat(m[1].replace(',','.'));
+    if (isNaN(v)) return;
+    var info = getRoasInfo(v);
+    td.classList.add(info.cls);
+    var span = document.createElement('span');
+    span.className = info.badge;
+    span.style.marginLeft = '4px';
+    span.textContent = info.lbl;
+    td.appendChild(span);
+  });
+});
+</script>
+
+
+</body></html>
